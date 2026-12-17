@@ -1,0 +1,54 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    color-scheme: dark;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    @apply bg-cosmic-950 font-sans text-slate-100 antialiased;
+    min-height: 100dvh;
+  }
+
+  button {
+    @apply select-none;
+  }
+}
+
+@layer components {
+  .glass {
+    @apply rounded-3xl border border-white/10 bg-white/[0.04] backdrop-blur-xl;
+    box-shadow: 0 30px 80px -40px rgba(56, 189, 248, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+
+  .orb {
+    @apply pointer-events-none absolute rounded-full blur-3xl opacity-40 animate-float;
+  }
+
+  .starfield {
+    background-image:
+      radial-gradient(1px 1px at 12% 18%, rgba(255, 255, 255, 0.75), transparent),
+      radial-gradient(1px 1px at 68% 42%, rgba(255, 255, 255, 0.6), transparent),
+      radial-gradient(1.5px 1.5px at 36% 77%, rgba(246, 227, 161, 0.7), transparent),
+      radial-gradient(1px 1px at 88% 88%, rgba(125, 211, 252, 0.7), transparent),
+      radial-gradient(1px 1px at 52% 8%, rgba(255, 255, 255, 0.5), transparent);
+    background-size: 340px 340px, 420px 420px, 520px 520px, 300px 300px, 460px 460px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.auth-input {
+  @apply block w-full rounded-xl border border-white/10 bg-white/[.045] px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-slate-600 focus:border-electric-300/60 focus:bg-white/[.07] focus:ring-2 focus:ring-electric-300/10;
+}

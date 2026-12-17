@@ -1,0 +1,46 @@
+{
+  "name": "nova-infinity-x",
+  "private": true,
+  "version": "1.4.0",
+  "author": "Adomokhai David Ephraim",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && npm run build:protected && node scripts/check-public-bundle.mjs",
+    "lint": "eslint .",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.functions.json",
+    "build:protected": "vite build --config vite.protected.config.ts && node scripts/build-protected.mjs",
+    "source-edition": "node scripts/make-source-edition.mjs"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.2",
+    "lucide-react": "^0.446.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.9.1",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.5",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^5.1.1",
+    "autoprefixer": "^10.4.18",
+    "eslint": "^9.9.1",
+    "eslint-plugin-react-hooks": "^5.1.0-rc.0",
+    "eslint-plugin-react-refresh": "^0.4.11",
+    "globals": "^15.9.0",
+    "postcss": "^8.4.35",
+    "tailwindcss": "^3.4.1",
+    "typescript": "^5.5.3",
+    "typescript-eslint": "^8.3.0",
+    "vite": "^7.3.7",
+    "vitest": "^3.2.7"
+  },
+  "description": "Nova Infinity X: a scientific and advanced mathematics workspace (calculator, algebra, calculus, graphing with sliders, linear algebra, complex numbers, numerical methods, sequences and series) built with React and TypeScript.",
+  "license": "SEE LICENSE IN LICENSE.txt",
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

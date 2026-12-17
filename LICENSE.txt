@@ -1,0 +1,63 @@
+Nova Infinity X - Proprietary License
+
+Copyright (c) 2026 Adomokhai David Ephraim. All rights reserved.
+
+This is a proprietary license, not an open-source license. The purchaser receives
+only the rights included in the edition purchased. Payment does not transfer
+ownership or copyright in Nova Infinity X.
+
+EDITION A: APP EDITION (COMPILED APPLICATION)
+
+Subject to payment, the licensor grants the purchaser a non-exclusive,
+non-transferable, perpetual license to run the compiled Nova Infinity X
+application for personal or commercial use and to make it available to the
+purchaser's own end users as part of the purchaser's own service or project.
+
+The App Edition does not include the original project repository or a license
+to modify, extract, republish, sublicense, or sell Nova Infinity X as a
+standalone application or competing product. The purchaser may not claim
+ownership of Nova Infinity X.
+
+EDITION B: SOURCE CODE EDITION
+
+Subject to payment, the licensor grants the purchaser a non-exclusive,
+non-transferable, perpetual license to:
+
+1. Use and modify the supplied source code for the purchaser's own personal or
+   commercial projects, including deploying built applications to end users.
+2. Keep the source code in the purchaser's private repositories.
+
+The purchaser may NOT:
+
+1. Resell, redistribute, sublicense, or publish the source code, in whole or in
+   part, as source code, a template, a starter kit, or a competing code product.
+2. Share the source code outside the purchaser's own organisation.
+3. Claim authorship or ownership of the original Nova Infinity X codebase.
+
+EDITION C: SOURCE CODE + APP BUNDLE
+
+The Bundle Edition includes the rights in both the App Edition and the Source
+Code Edition. It does not grant any additional right to resell, sublicense, or
+redistribute the source code.
+
+GENERAL TERMS (APPLY TO ALL EDITIONS)
+
+1. All rights not expressly granted above are reserved by the licensor.
+2. The purchaser may not remove copyright or proprietary notices from the
+   supplied materials.
+3. Third-party packages installed through npm remain under their own licenses.
+   Their licenses are not replaced by this license.
+4. The software is provided "AS IS", without warranty of any kind, to the
+   maximum extent permitted by applicable law. The licensor is not liable for
+   claims or damages arising from use of the software, to the maximum extent
+   permitted by applicable law.
+5. Mathematical results should be independently verified before being relied
+   on for academic, professional, financial, medical, engineering, or other
+   consequential decisions.
+
+For permissions beyond these terms, including source-code redistribution,
+white-label resale, or transfer of ownership, contact the copyright holder for
+a separate written agreement.
+
+This is a general-purpose commercial license draft, not legal advice. Have a
+qualified lawyer review it for the countries and marketplaces where you sell.

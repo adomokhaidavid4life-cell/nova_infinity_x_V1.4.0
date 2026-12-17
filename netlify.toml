@@ -1,0 +1,73 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22.12.0"
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+
+[[headers]]
+  for = "/manifest.webmanifest"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+# Friendly same-origin API routes for the account foundation.
+[[redirects]]
+  from = "/api/auth/register"
+  to = "/.netlify/functions/auth-register"
+  status = 200
+
+[[redirects]]
+  from = "/api/auth/login"
+  to = "/.netlify/functions/auth-login"
+  status = 200
+
+[[redirects]]
+  from = "/api/auth/me"
+  to = "/.netlify/functions/auth-me"
+  status = 200
+
+[[redirects]]
+  from = "/api/auth/logout"
+  to = "/.netlify/functions/auth-logout"
+  status = 200
+
+[[redirects]]
+  from = "/api/auth/password"
+  to = "/.netlify/functions/auth-password"
+  status = 200
+
+[[redirects]]
+  from = "/api/licence/activate"
+  to = "/.netlify/functions/licence-activate"
+  status = 200
+
+[[redirects]]
+  from = "/api/entitlements"
+  to = "/.netlify/functions/entitlements-me"
+  status = 200
+
+[[redirects]]
+  from = "/api/app/workspaces.js"
+  to = "/.netlify/functions/app-bundle"
+  status = 200
+
+[functions]
+  node_bundler = "esbuild"
+
+# Security headers for every response.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "DENY"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+    # Enforced since v1.3.2 after a real-browser check (all 8 workspaces, sign-in, paywall, service worker: 0 violations).
+    # If a future change needs another origin, loosen the matching directive here; see DEPLOYMENT.md.
+    Strict-Transport-Security = "max-age=31536000"
+    Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
