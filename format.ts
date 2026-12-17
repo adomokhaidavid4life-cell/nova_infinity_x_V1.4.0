@@ -1,68 +1,57 @@
-import { formatNumber, formatRational } from '@/math/format';
-import type { Expr } from './expr';
+import { type Rational } from '@/math/rational';
+import { rIsZero, type GaussianRational } from './exact';
+import { type Complex } from './numeric';
 
-const PREC_SUM = 1;
-const PREC_PRODUCT = 2;
-const PREC_NEGATE = 3;
-const PREC_POWER = 4;
-const PREC_ATOM = 5;
+const MAX_PI_DENOMINATOR = 12;
 
-function precedence(e: Expr): number {
-  switch (e.kind) {
-    case 'bin':
-      if (e.op === '+' || e.op === '-') return PREC_SUM;
-      if (e.op === '^') return PREC_POWER;
-      return PREC_PRODUCT;
-    case 'neg':
-      return PREC_NEGATE;
-    case 'num':
-      return e.value.numerator < 0n ? PREC_NEGATE : PREC_ATOM;
-    default:
-      return PREC_ATOM;
-  }
+export function formatRational(value: Rational): string {
+  return value.denominator === 1n ? value.numerator.toString() : `${value.numerator}/${value.denominator}`;
 }
 
-function wrap(text: string, inner: Expr, minimum: number): string {
-  return precedence(inner) < minimum ? `(${text})` : text;
+export function formatExactComplex(value: GaussianRational): string {
+  if (rIsZero(value.im)) return formatRational(value.re);
+  const negativeImag = value.im.numerator < 0n;
+  const magnitude: Rational = negativeImag
+    ? { numerator: -value.im.numerator, denominator: value.im.denominator }
+    : value.im;
+  const imagText = magnitude.numerator === magnitude.denominator ? 'i' : `${formatRational(magnitude)}i`;
+  if (rIsZero(value.re)) return `${negativeImag ? '-' : ''}${imagText}`;
+  return `${formatRational(value.re)} ${negativeImag ? '-' : '+'} ${imagText}`;
 }
 
-export function formatExpr(e: Expr): string {
-  switch (e.kind) {
-    case 'num':
-      return formatRational(e.value);
-    case 'const':
-      return e.name === 'pi' ? 'π' : 'e';
-    case 'var':
-      return 'x';
-    case 'neg':
-      return `−${wrap(formatExpr(e.arg), e.arg, PREC_NEGATE)}`;
-    case 'fn':
-      return `${e.name}(${formatExpr(e.arg)})`;
-    case 'bin':
-      return formatBinary(e.op, e.left, e.right);
-  }
+export function formatReal(x: number): string {
+  if (Math.abs(x) < 1e-10) return '0';
+  return String(Number(x.toPrecision(10)));
 }
 
-function formatBinary(op: '+' | '-' | '*' | '/' | '^', left: Expr, right: Expr): string {
-  if (op === '+') {
-    if (right.kind === 'neg') return `${wrap(formatExpr(left), left, PREC_SUM)} − ${wrap(formatExpr(right.arg), right.arg, PREC_PRODUCT)}`;
-    return `${wrap(formatExpr(left), left, PREC_SUM)} + ${wrap(formatExpr(right), right, PREC_PRODUCT)}`;
-  }
-  if (op === '-') return `${wrap(formatExpr(left), left, PREC_SUM)} − ${wrap(formatExpr(right), right, PREC_PRODUCT)}`;
-  if (op === '*') return `${wrap(formatExpr(left), left, PREC_PRODUCT)}·${wrap(formatExpr(right), right, PREC_POWER)}`;
-  if (op === '/') return `${wrap(formatExpr(left), left, PREC_PRODUCT)}/${wrap(formatExpr(right), right, PREC_POWER)}`;
-  if (right.kind === 'num' && right.value.denominator === 2n && right.value.numerator === 1n) {
-    return `√(${formatExpr(left)})`;
-  }
-  const exponent = right.kind === 'num' || right.kind === 'var' || right.kind === 'const' || right.kind === 'fn'
-    ? formatExpr(right)
-    : `(${formatExpr(right)})`;
-  return `${wrap(formatExpr(left), left, PREC_ATOM)}^${exponent}`;
+export function formatComplexApprox(z: Complex): string {
+  const real = formatReal(z.re);
+  const imagMagnitude = formatReal(Math.abs(z.im));
+  if (imagMagnitude === '0') return real;
+  const negativeImag = z.im < 0;
+  const imagText = imagMagnitude === '1' ? 'i' : `${imagMagnitude}i`;
+  if (real === '0') return `${negativeImag ? '-' : ''}${imagText}`;
+  return `${real} ${negativeImag ? '-' : '+'} ${imagText}`;
 }
 
-export function formatApprox(value: number): string {
-  if (Number.isNaN(value)) return 'undefined';
-  if (value === Infinity) return '+∞';
-  if (value === -Infinity) return '−∞';
-  return formatNumber(value);
+export function formatAngleSymbol(theta: number): string | null {
+  const fraction = theta / Math.PI;
+  for (let denominator = 1; denominator <= MAX_PI_DENOMINATOR; denominator++) {
+    const numerator = Math.round(fraction * denominator);
+    if (Math.abs(fraction * denominator - numerator) > 1e-9) continue;
+    if (numerator === 0) return '0';
+    const magnitude = Math.abs(numerator) === 1 ? 'π' : `${Math.abs(numerator)}π`;
+    const body = denominator === 1 ? magnitude : `${magnitude}/${denominator}`;
+    return numerator < 0 ? `-${body}` : body;
+  }
+  return null;
+}
+
+export function formatAngle(theta: number, exact: boolean): string {
+  const symbol = exact ? formatAngleSymbol(theta) : null;
+  return symbol ?? formatReal(theta);
+}
+
+export function formatDegrees(theta: number): string {
+  return `${formatReal((theta * 180) / Math.PI)}°`;
 }

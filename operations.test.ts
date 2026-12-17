@@ -1,290 +1,250 @@
 import { describe, expect, it } from 'vitest';
-import { AlgebraError } from './errors';
-import { runOperation, splitRelation } from './operations';
-import type { AlgebraResult } from './result';
+import { MathError } from '@/math/errors';
+import { parseAngle } from './parse';
+import { runComplexOperation, type ComplexInputs, type ComplexOperation } from './operations';
+import type { ComplexResult } from './result';
+import { complex, cAbs } from './numeric';
 
-const values = (result: AlgebraResult) => result.lines.map((line) => line.value);
-const tones = (result: AlgebraResult) => result.lines.map((line) => line.tone);
+const BASE: ComplexInputs = {
+  z: '3 + 4i',
+  w: '1 - 2i',
+  n: '3',
+  angle: 'pi/3',
+  fn: 'sin',
+  coefficients: ['1', '0', '1'],
+};
 
-function errorKind(fn: () => unknown): string | null {
-  try {
-    fn();
-    return null;
-  } catch (error) {
-    return error instanceof AlgebraError ? error.kind : 'other';
-  }
+function run(operation: ComplexOperation, overrides: Partial<ComplexInputs> = {}): ComplexResult {
+  return runComplexOperation(operation, { ...BASE, ...overrides });
 }
 
-describe('simplify', () => {
-  it('expands products', () => {
-    expect(values(runOperation('simplify', '(x+1)*(x-1)'))).toEqual(['x^2 - 1']);
+function valueOf(result: ComplexResult, label: string): string {
+  const line = result.lines.find((candidate) => candidate.label === label);
+  if (!line) throw new Error(`No line labelled ${label}`);
+  return line.value;
+}
+
+function resultPoints(result: ComplexResult) {
+  return result.points.filter((point) => point.role === 'result');
+}
+
+describe('arithmetic operations', () => {
+  it('adds and subtracts exactly', () => {
+    expect(valueOf(run('add'), 'z + w')).toBe('4 + 2i');
+    expect(valueOf(run('subtract'), 'z − w')).toBe('2 + 6i');
   });
 
-  it('collects like terms', () => {
-    expect(values(runOperation('simplify', '2x + 3x - x'))).toEqual(['4x']);
+  it('multiplies using i² = -1', () => {
+    expect(valueOf(run('multiply'), 'z × w')).toBe('11 - 2i');
   });
 
-  it('cancels common factors in a rational expression', () => {
-    expect(values(runOperation('simplify', '(x^2-1)/(x-1)'))).toEqual(['x + 1']);
+  it('divides by multiplying by the conjugate', () => {
+    expect(valueOf(run('divide'), 'z ÷ w')).toBe('-1 + 2i');
+    const result = run('divide');
+    expect(result.notes[0]).toMatch(/Check/);
   });
 
-  it('gives an exact fraction and a labelled decimal for numbers', () => {
-    const result = runOperation('simplify', '1/2 + 1/3');
-    expect(values(result)[0]).toContain('5/6');
-    expect(tones(result)).toEqual(['exact', 'approx']);
+  it('refuses division by zero', () => {
+    expect(() => run('divide', { w: '0' })).toThrow(MathError);
+    expect(() => run('divide', { w: '0' })).toThrow(/divide by zero/i);
   });
 
-  it('rejects an empty input', () => {
-    expect(errorKind(() => runOperation('simplify', '   '))).toBe('syntax');
-  });
-
-  it('rejects an unclosed bracket', () => {
-    expect(errorKind(() => runOperation('simplify', '(x+1'))).toBe('syntax');
-  });
-
-  it('rejects unsupported functions with a clear error', () => {
-    expect(errorKind(() => runOperation('simplify', 'sqrt(x)'))).toBe('unsupported');
-  });
-});
-
-describe('factor', () => {
-  it('factors a monic quadratic', () => {
-    const result = runOperation('factor', 'x^2 - 5x + 6');
-    expect(values(result)).toEqual(['(x - 2)(x - 3)']);
-    expect(tones(result)).toEqual(['exact']);
-  });
-
-  it('pulls out a common constant', () => {
-    expect(values(runOperation('factor', '2x^2 - 8'))).toEqual(['2(x + 2)(x - 2)']);
-  });
-
-  it('factors out a root at zero', () => {
-    const text = values(runOperation('factor', 'x^3 - x'))[0];
-    expect(text).toContain('(x - 1)');
-    expect(text).toContain('(x + 1)');
-    expect(text).toContain('x');
-  });
-
-  it('leaves an irreducible quadratic over the rationals unchanged', () => {
-    expect(values(runOperation('factor', 'x^2 + 1'))).toEqual(['(x^2 + 1)']);
-  });
-
-  it('cancels a common factor before factoring a rational expression', () => {
-    expect(values(runOperation('factor', '(x^2 - 4)/(x + 2)'))[0]).toBe('(x - 2)');
-  });
-
-  it('factors the numerator and denominator of a rational expression that does not cancel', () => {
-    expect(values(runOperation('factor', '(x^2 - 4)/(x^2 + 1)'))[0]).toBe('(x + 2)(x - 2)/(x^2 + 1)');
+  it('checks that z times its conjugate equals |z|^2 through the parts view', () => {
+    const result = run('properties', { z: '3 + 4i' });
+    expect(valueOf(result, 'Conjugate z̄')).toBe('3 - 4i');
+    expect(valueOf(result, 'Squared modulus |z|²')).toBe('25');
+    expect(valueOf(result, 'Modulus |z|')).toBe('5');
   });
 });
 
-describe('divide', () => {
-  it('gives quotient and remainder for non-exact division', () => {
-    const result = runOperation('divide', '(x^2 + 1)/(x - 1)');
-    expect(values(result)).toEqual(['x + 1', '2', 'x + 1 + (2)/(x - 1)']);
+describe('parts and forms', () => {
+  it('gives the exact argument for pure imaginary and axis numbers', () => {
+    const result = run('properties', { z: '-2i' });
+    expect(valueOf(result, 'Argument arg z')).toMatch(/^-π\/2 rad/);
+    expect(valueOf(result, 'Polar form')).toBe('2(cos -π/2 + i sin -π/2)');
   });
 
-  it('reports exact division as a polynomial quotient with no remainder', () => {
-    const result = runOperation('divide', '(x^3 - 1)/(x - 1)');
-    expect(values(result)[0]).toBe('x^2 + x + 1');
-    expect(result.lines.some((line) => line.label === 'Remainder')).toBe(false);
+  it('gives a labelled approximate argument for general numbers', () => {
+    const result = run('properties', { z: '1 + 2i' });
+    const argument = result.lines.find((line) => line.label === 'Argument arg z');
+    expect(argument?.tone).toBe('approx');
+    expect(argument?.value).toMatch(/^1\.107148718 rad/);
   });
 
-  it('shows a zero remainder when a denominator stays in the expression', () => {
-    const result = runOperation('divide', '(x^3 + 2x - 3)/(x^2 + 1)');
-    expect(values(result)[0]).toBe('x');
-    expect(values(result)[1]).toBe('x - 3');
-  });
-
-  it('divides by a zero polynomial with a domain error', () => {
-    expect(errorKind(() => runOperation('divide', '(x+1)/(x-x)'))).toBe('domain');
-  });
-
-  it('divides numbers as a plain fraction', () => {
-    expect(values(runOperation('divide', '(6)/(4)'))[0]).toContain('3/2');
-  });
-
-  it('rejects two different variables', () => {
-    expect(errorKind(() => runOperation('divide', '(x+y)/(x-1)'))).toBe('unsupported');
+  it('reports that zero has no argument', () => {
+    const result = run('properties', { z: '0' });
+    expect(valueOf(result, 'Argument arg z')).toMatch(/Undefined/);
   });
 });
 
-describe('substitute', () => {
-  it('evaluates a polynomial exactly', () => {
-    const result = runOperation('substitute', 'x^2 + 3x', 'x = 2');
-    expect(values(result)[0]).toBe('10');
-    expect(tones(result)[0]).toBe('exact');
+describe('Euler form', () => {
+  it('writes pi/3 in Euler form with an approximate rectangular part', () => {
+    const result = run('euler', { angle: 'pi/3' });
+    expect(valueOf(result, 'Euler form')).toBe('e^(iπ/3)');
+    expect(valueOf(result, 'Rectangular form')).toBe('≈ 0.5 + 0.8660254038i');
   });
 
-  it('evaluates a rational expression', () => {
-    expect(values(runOperation('substitute', '(x+1)/(x+3)', 'x = 1'))[0]).toContain('1/2');
+  it('gives exact rectangular form at pi and the identity note', () => {
+    const result = run('euler', { angle: 'pi' });
+    expect(valueOf(result, 'Rectangular form')).toBe('-1');
+    expect(result.notes.some((note) => note.includes('e^(iπ) + 1 = 0'))).toBe(true);
   });
 
-  it('reports a zero denominator as a domain error', () => {
-    expect(errorKind(() => runOperation('substitute', '(x+1)/(x-1)', 'x = 1'))).toBe('domain');
-  });
-
-  it('requires at least one value', () => {
-    expect(errorKind(() => runOperation('substitute', 'x^2', ''))).toBe('syntax');
-  });
-
-  it('requires name = value format', () => {
-    expect(errorKind(() => runOperation('substitute', 'x^2', '2'))).toBe('syntax');
+  it('reads symbolic angles with pi', () => {
+    expect(parseAngle('pi/2')).toEqual({ radians: Math.PI / 2, symbolic: true });
+    expect(parseAngle('-2pi/3').radians).toBeCloseTo((-2 * Math.PI) / 3, 12);
+    expect(parseAngle('0.5')).toEqual({ radians: 0.5, symbolic: false });
+    expect(() => parseAngle('abc')).toThrow(/real number/);
   });
 });
 
-describe('solve equations', () => {
-  it('solves a linear equation', () => {
-    expect(values(runOperation('solve', '2x + 3 = 7'))).toEqual(['x = 2']);
+describe('powers and roots', () => {
+  it('computes integer powers exactly', () => {
+    expect(valueOf(run('power', { z: '1 + i', w: '8' }), 'z^8')).toBe('16');
+    expect(valueOf(run('power', { z: '1 + i', w: '-2' }), 'z^-2')).toBe('-1/2i');
   });
 
-  it('reports no solution for a contradiction', () => {
-    expect(values(runOperation('solve', '3x + 1 = 3x + 4'))).toEqual(['No solution']);
+  it('gives the principal square root exactly for w = 1/2', () => {
+    const result = run('power', { z: '-4', w: '1/2' });
+    expect(valueOf(result, 'z^(1/2)')).toBe('2i');
   });
 
-  it('solves a quadratic with two rational roots', () => {
-    expect(values(runOperation('solve', 'x^2 - 5x + 6 = 0'))).toEqual(['x = 2', 'x = 3']);
+  it('gives a labelled approximate principal value for non-integer exponents', () => {
+    const result = run('power', { z: '-1', w: '1/3' });
+    expect(result.lines[0]?.tone).toBe('approx');
+    expect(result.lines[0]?.value).toBe('≈ 0.5 + 0.8660254038i');
   });
 
-  it('gives a double root once', () => {
-    expect(values(runOperation('solve', 'x^2 - 4x + 4 = 0'))).toEqual(['x = 2']);
+  it('gives exact square roots as a pair', () => {
+    const result = run('roots', { z: '-4', n: '2' });
+    expect(result.lines.map((line) => line.value)).toEqual(['2i', '-2i']);
   });
 
-  it('gives exact surds for an irrational quadratic', () => {
-    const result = runOperation('solve', 'x^2 - 2 = 0');
-    expect(values(result)).toEqual(['x = -√2', 'x ≈ -1.41421356237', 'x = √2', 'x ≈ 1.41421356237']);
-    expect(tones(result)).toEqual(['exact', 'approx', 'exact', 'approx']);
+  it('gives n roots whose nth powers return to z', () => {
+    const result = run('roots', { z: '8', n: '3' });
+    const roots = resultPoints(result);
+    expect(roots).toHaveLength(3);
+    for (const root of roots) {
+      expect(cAbs(complex(root.re, root.im))).toBeCloseTo(2, 9);
+      const cube = complex(root.re, root.im);
+      const value = complex(
+        cube.re * cube.re * cube.re - 3 * cube.re * cube.im * cube.im,
+        3 * cube.re * cube.re * cube.im - cube.im * cube.im * cube.im
+      );
+      expect(value.re).toBeCloseTo(8, 9);
+      expect(value.im).toBeCloseTo(0, 9);
+    }
   });
 
-  it('reports no real solutions for a negative discriminant', () => {
-    expect(values(runOperation('solve', 'x^2 + 1 = 0'))).toEqual(['No solution']);
+  it('returns z itself for the first root and a single zero root for z = 0', () => {
+    expect(resultPoints(run('roots', { z: '2 + i', n: '1' }))[0]?.re).toBeCloseTo(2, 12);
+    expect(valueOf(run('roots', { z: '0', n: '4' }), 'Root 0')).toBe('≈ 0');
+    expect(run('roots', { z: '0', n: '4' }).lines).toHaveLength(1);
   });
 
-  it('moves terms from both sides', () => {
-    expect(values(runOperation('solve', 'x^2 = 3x - 2'))).toEqual(['x = 1', 'x = 2']);
+  it('validates the root index', () => {
+    expect(() => run('roots', { n: '0' })).toThrow(/between 1 and 50/);
+    expect(() => run('roots', { n: '2.5' })).toThrow(/whole number/);
+  });
+});
+
+describe('De Moivre', () => {
+  it('matches the exact power for an integer exponent', () => {
+    const result = run('demoivre', { z: '1 + i', n: '8' });
+    expect(valueOf(result, 'Exact power z^n')).toBe('16');
+    expect(result.notes.some((note) => note.includes('agrees'))).toBe(true);
   });
 
-  it('solves a cubic with three rational roots', () => {
-    expect(values(runOperation('solve', 'x^3 - 2x^2 - 5x + 6 = 0'))).toEqual(['x = -2', 'x = 1', 'x = 3']);
+  it('handles negative exponents', () => {
+    const result = run('demoivre', { z: '1 + i', n: '-2' });
+    expect(valueOf(result, 'Exact power z^n')).toBe('-1/2i');
   });
 
-  it('finds every rational root of a quartic by deflation', () => {
-    expect(values(runOperation('solve', 'x^4 - 5x^2 + 4 = 0'))).toEqual(['x = -2', 'x = -1', 'x = 1', 'x = 2']);
+  it('delegates z = 0 to the exact power rules', () => {
+    expect(valueOf(run('demoivre', { z: '0', n: '2' }), 'z^2')).toBe('0');
+    expect(() => run('demoivre', { z: '0', n: '-1' })).toThrow(/negative power/);
+  });
+});
+
+describe('logarithms', () => {
+  it('gives Log(-1) = i pi as the principal value', () => {
+    const result = run('log', { z: '-1' });
+    expect(valueOf(result, 'Principal value Log z')).toBe('≈ 3.141592654i');
   });
 
-  it('removes the factor x from an equation with a zero root', () => {
-    expect(values(runOperation('solve', 'x^3 - x = 0'))).toEqual(['x = -1', 'x = 0', 'x = 1']);
+  it('lists branch values differing by 2 pi i', () => {
+    const result = run('log', { z: 'i' });
+    const k0 = result.lines.find((line) => line.label === 'Branch k = 0');
+    const k1 = result.lines.find((line) => line.label === 'Branch k = 1');
+    expect(k0?.value).toBe('≈ 1.570796327i');
+    expect(k1?.value).toBe('≈ 7.853981634i');
   });
 
-  it('labels an irrational cubic root as an approximation', () => {
-    const result = runOperation('solve', 'x^3 - 3 = 0');
+  it('refuses the logarithm of zero', () => {
+    expect(() => run('log', { z: '0' })).toThrow(/logarithm of 0/);
+  });
+});
+
+describe('functions', () => {
+  it('returns exact values at zero', () => {
+    expect(valueOf(run('function', { z: '0', fn: 'cos' }), 'cos(0)')).toBe('1');
+    expect(valueOf(run('function', { z: '0', fn: 'sin' }), 'sin(0)')).toBe('0');
+  });
+
+  it('evaluates sin(iy) = i sinh y approximately', () => {
+    const result = run('function', { z: '0 + i', fn: 'sin' });
+    expect(result.lines[0]?.value).toBe('≈ 1.175201194i');
+  });
+});
+
+describe('equation solving', () => {
+  it('solves z^2 + 1 = 0 with exact roots i and -i', () => {
+    const result = run('solve', { coefficients: ['1', '0', '1'] });
+    expect(result.lines.map((line) => line.value)).toEqual(['i', '-i']);
+  });
+
+  it('solves z^2 - 2z + 2 = 0 with roots 1 + i and 1 - i', () => {
+    const result = run('solve', { coefficients: ['1', '-2', '2'] });
+    expect(result.lines.map((line) => line.value)).toEqual(['1 + i', '1 - i']);
+  });
+
+  it('solves z^2 = 2i with exact roots ±(1 + i)', () => {
+    const result = run('solve', { coefficients: ['1', '0', '-2i'] });
+    expect(result.lines.map((line) => line.value)).toEqual(['1 + i', '-1 - i']);
+  });
+
+  it('reports one repeated root for a zero discriminant', () => {
+    const result = run('solve', { coefficients: ['1', '2', '1'] });
     expect(result.lines).toHaveLength(1);
-    expect(result.lines[0].tone).toBe('approx');
-    expect(result.lines[0].value).toMatch(/^x ≈ 1\.44224/);
+    expect(result.lines[0]?.value).toBe('-1');
   });
 
-  it('solves an equation with a variable in the denominator', () => {
-    const result = runOperation('solve', '1/x = 2');
-    expect(values(result)).toEqual(['x = 1/2']);
-    expect(result.notes.join(' ')).toContain('x ≠ 0');
+  it('solves linear equations exactly', () => {
+    const result = run('solve', { coefficients: ['2', '-4i'] });
+    expect(result.lines[0]?.value).toBe('2i');
   });
 
-  it('solves a rational equation and rejects the excluded value', () => {
-    const result = runOperation('solve', 'x/(x-1) = 2');
-    expect(values(result)).toEqual(['x = 2']);
-    expect(result.notes.join(' ')).toContain('x ≠ 1');
+  it('reduces the degree when the leading coefficient is zero', () => {
+    const result = run('solve', { coefficients: ['0', '1', '-1'] });
+    expect(result.lines[0]?.value).toBe('1');
   });
 
-  it('rejects radicals with a clear unsupported error', () => {
-    expect(errorKind(() => runOperation('solve', 'sqrt(x) = 2'))).toBe('unsupported');
+  it('reports no solution and every solution for constants', () => {
+    expect(run('solve', { coefficients: ['0', '0', '5'] }).lines[0]?.value).toBe('No solution');
+    expect(run('solve', { coefficients: ['0', '0'] }).lines[0]?.value).toBe('Every complex number is a solution');
   });
 
-  it('rejects a single equation with two variables', () => {
-    expect(errorKind(() => runOperation('solve', '2x + y = 5'))).toBe('unsupported');
-  });
-
-  it('rejects two equals signs', () => {
-    expect(errorKind(() => runOperation('solve', 'x = 1 = 2'))).toBe('syntax');
-  });
-
-  it('rejects an empty equation', () => {
-    expect(errorKind(() => runOperation('solve', '  '))).toBe('syntax');
+  it('finds three approximate roots of z^3 = 1 and checks them', () => {
+    const result = run('solve', { coefficients: ['1', '0', '0', '-1'] });
+    expect(result.lines).toHaveLength(3);
+    expect(result.lines.every((line) => line.tone === 'approx')).toBe(true);
+    expect(result.notes.some((note) => note.includes('passes the substitution check'))).toBe(true);
   });
 });
 
-describe('solve systems', () => {
-  it('solves two linear equations', () => {
-    expect(values(runOperation('solve', '2x + y = 5; x - y = 1'))).toEqual(['x = 2', 'y = 1']);
-  });
-
-  it('reports contradictory equations', () => {
-    expect(values(runOperation('solve', 'x + y = 1; x + y = 2'))).toEqual([
-      'No solution (the equations contradict each other)',
-    ]);
-  });
-
-  it('reports infinitely many solutions for dependent equations', () => {
-    const result = runOperation('solve', 'x + y = 1; 2x + 2y = 2');
-    expect(result.notes.join(' ')).toContain('Infinitely many solutions');
-  });
-
-  it('solves a three-variable system', () => {
-    expect(values(runOperation('solve', 'x + y + z = 6; x - y = 0; y - z = 0'))).toEqual(['x = 2', 'y = 2', 'z = 2']);
-  });
-
-  it('rejects a nonlinear system', () => {
-    expect(errorKind(() => runOperation('solve', 'x^2 - 2x + 1 = 0; x = 1'))).toBe('unsupported');
-  });
-
-  it('rejects inequalities inside a system', () => {
-    expect(errorKind(() => runOperation('solve', 'x + y = 1; x > 0'))).toBe('unsupported');
-  });
-});
-
-describe('solve inequalities', () => {
-  it('solves a linear inequality', () => {
-    expect(values(runOperation('solve', '2x + 3 > 7'))).toEqual(['x ∈ (2, ∞)']);
-  });
-
-  it('includes the boundary for a non-strict inequality', () => {
-    expect(values(runOperation('solve', '2x + 3 <= 7'))).toEqual(['x ∈ (-∞, 2]']);
-  });
-
-  it('solves a quadratic inequality between roots', () => {
-    expect(values(runOperation('solve', 'x^2 - 4 < 0'))).toEqual(['x ∈ (-2, 2)']);
-  });
-
-  it('solves a quadratic inequality outside roots', () => {
-    expect(values(runOperation('solve', 'x^2 + 3x - 4 >= 0'))).toEqual(['x ∈ (-∞, -4] ∪ [1, ∞)']);
-  });
-
-  it('reports no solution when nothing satisfies it', () => {
-    expect(values(runOperation('solve', 'x^2 + 1 < 0'))).toEqual(['No solution']);
-  });
-
-  it('is true everywhere when the sign never changes', () => {
-    expect(values(runOperation('solve', 'x^2 + 1 > 0'))).toEqual(['x ∈ (-∞, ∞)']);
-  });
-
-  it('excludes values that make a denominator zero', () => {
-    const result = runOperation('solve', '1/(x-1) > 0');
-    expect(values(result)).toEqual(['x ∈ (1, ∞)']);
-    expect(result.notes.join(' ')).toContain('denominator');
-  });
-
-  it('accepts the ≥ symbol', () => {
-    expect(values(runOperation('solve', 'x ≥ 3'))).toEqual(['x ∈ [3, ∞)']);
-  });
-});
-
-describe('relation parsing', () => {
-  it('splits an equation at its sign', () => {
-    const { relation } = splitRelation('x + 1 <= 2');
-    expect(relation).toBe('<=');
-  });
-
-  it('treats an expression with no sign as equal to zero', () => {
-    const { relation } = splitRelation('x - 1');
-    expect(relation).toBe('=');
+describe('input handling', () => {
+  it('reports an input that is not a number clearly', () => {
+    expect(() => run('add', { z: 'hello' })).toThrow(/z must be a complex number/);
+    expect(() => run('add', { w: '' })).toThrow(/w must be a complex number/);
   });
 });
