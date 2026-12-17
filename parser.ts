@@ -1,239 +1,171 @@
-import { createRational, type Rational } from '@/math/rational';
-import { AlgebraError } from './errors';
-import {
-  addPoly,
-  constantPoly,
-  isZeroPoly,
-  mulPoly,
-  must,
-  negPoly,
-  ONE,
-  powPoly,
-  subPoly,
-  variablePoly,
-  variablesOf,
-  ZERO,
-  type Poly,
-} from './polynomial';
-import { simplifyRatio, type RatioExpr } from './ratio';
+import { MathError } from './errors';
+import { CONSTANT_NAMES, FUNCTIONS } from './functions';
+import { createRational, decimalLiteralToRational, type Rational } from './rational';
+import { tokenize, type Token } from './tokenizer';
+import type { BinaryOperator, Node } from './types';
 
-const UNSUPPORTED_NAMES = new Set([
-  'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
-  'sqrt', 'cbrt', 'root', 'ln', 'log', 'exp', 'abs', 'pi',
-]);
+const BINARY_POWER: Record<BinaryOperator, { left: number; right: number }> = {
+  '+': { left: 10, right: 10 },
+  '-': { left: 10, right: 10 },
+  '*': { left: 20, right: 20 },
+  '/': { left: 20, right: 20 },
+  '^': { left: 40, right: 39 },
+};
+const IMPLICIT_MULTIPLICATION_POWER = 20;
+const UNARY_POWER = 25;
+const POSTFIX_POWER = 50;
 
-const MAX_POWER = 100;
+function isBinaryOperator(op: string): op is BinaryOperator {
+  return op in BINARY_POWER;
+}
 
-type Token =
-  | { type: 'num'; text: string }
-  | { type: 'id'; text: string }
-  | { type: 'op'; text: string };
+function startsOperand(token: Token): boolean {
+  return token.type === 'number' || token.type === 'identifier' || token.type === 'lparen';
+}
 
-function tokenize(source: string): Token[] {
-  const normalized = source.replace(/×|·/g, '*').replace(/÷/g, '/').replace(/−/g, '-');
-  const tokens: Token[] = [];
-  let i = 0;
-  while (i < normalized.length) {
-    const ch = normalized[i];
-    if (/\s/.test(ch)) {
-      i++;
-      continue;
-    }
-    const numberMatch = /^(\d+\.?\d*|\.\d+)/.exec(normalized.slice(i));
-    if (numberMatch) {
-      tokens.push({ type: 'num', text: numberMatch[1] });
-      i += numberMatch[1].length;
-      continue;
-    }
-    const wordMatch = /^[a-zA-Z]+/.exec(normalized.slice(i));
-    if (wordMatch) {
-      const word = wordMatch[0].toLowerCase();
-      if (UNSUPPORTED_NAMES.has(word)) {
-        throw new AlgebraError(`"${word}" is not supported in algebra yet`, 'unsupported');
+const incomplete = () => new MathError('Expression is incomplete', 'syntax');
+
+const numberNode = (value: number, exact: Rational | null): Node => ({ type: 'number', value, exact });
+
+// `a + b%` means a + a·b/100 (and `a - b%` means a - a·b/100), matching everyday calculator usage.
+function percentChange(base: Node, op: '+' | '-', percent: Node): Node {
+  const fraction: Node = { type: 'binary', op: '/', left: percent, right: numberNode(100, createRational(100n)) };
+  const factor: Node = {
+    type: 'binary',
+    op,
+    left: numberNode(1, createRational(1n)),
+    right: fraction,
+  };
+  return { type: 'binary', op: '*', left: base, right: factor };
+}
+
+export function parse(input: string): Node {
+  const tokens = tokenize(input);
+  if (tokens.length === 0) throw new MathError('Enter an expression to evaluate', 'syntax');
+
+  let pos = 0;
+  const peek = (): Token | undefined => tokens[pos];
+  const advance = (): Token => {
+    const token = tokens[pos];
+    if (!token) throw incomplete();
+    pos += 1;
+    return token;
+  };
+
+  function parseExpression(minPower: number): Node {
+    let left = parsePrefix();
+
+    for (;;) {
+      const token = peek();
+      if (!token) break;
+
+      if (token.type === 'operator' && (token.op === '!' || token.op === '%')) {
+        if (POSTFIX_POWER <= minPower) break;
+        pos += 1;
+        left = { type: 'postfix', op: token.op, arg: left };
+        continue;
       }
-      for (const letter of word) tokens.push({ type: 'id', text: letter });
-      i += wordMatch[0].length;
-      continue;
+
+      if (token.type === 'operator' && isBinaryOperator(token.op)) {
+        const power = BINARY_POWER[token.op];
+        if (power.left <= minPower) break;
+        pos += 1;
+        const op = token.op;
+        const right = parseExpression(power.right);
+        left =
+          (op === '+' || op === '-') && right.type === 'postfix' && right.op === '%'
+            ? percentChange(left, op, right.arg)
+            : { type: 'binary', op, left, right };
+        continue;
+      }
+
+      if (startsOperand(token)) {
+        if (IMPLICIT_MULTIPLICATION_POWER <= minPower) break;
+        left = {
+          type: 'binary',
+          op: '*',
+          left,
+          right: parseExpression(IMPLICIT_MULTIPLICATION_POWER),
+        };
+        continue;
+      }
+
+      break;
     }
-    if ('+-*/^()'.includes(ch)) {
-      tokens.push({ type: 'op', text: ch });
-      i++;
-      continue;
-    }
-    if (ch === '√') throw new AlgebraError('Square roots are not supported in algebra yet', 'unsupported');
-    throw new AlgebraError(`Unexpected symbol "${ch}"`, 'syntax');
-  }
-  return tokens;
-}
 
-function constantRatio(value: Rational): RatioExpr {
-  return { num: constantPoly(value), den: constantPoly(ONE) };
-}
-
-function parseNumber(text: string): Rational {
-  const match = /^(\d*)(?:\.(\d*))?$/.exec(text);
-  if (!match) throw new AlgebraError(`"${text}" is not a valid number`, 'syntax');
-  const fraction = match[2] ?? '';
-  return must(createRational(BigInt((match[1] ?? '') + fraction || '0'), 10n ** BigInt(fraction.length)));
-}
-
-class Parser {
-  private pos = 0;
-
-  constructor(private readonly tokens: Token[], private readonly source: string) {}
-
-  parse(): RatioExpr {
-    if (this.tokens.length === 0) throw new AlgebraError('Enter an expression to work with', 'syntax');
-    const result = this.sum();
-    if (this.pos < this.tokens.length) {
-      const token = this.tokens[this.pos];
-      throw new AlgebraError(
-        token.type === 'op' && token.text === ')' ? 'Unmatched closing parenthesis' : `Unexpected "${token.text}" in "${this.source}"`,
-        'syntax'
-      );
-    }
-    return result;
-  }
-
-  private peek(): Token | undefined {
-    return this.tokens[this.pos];
-  }
-
-  private isOp(text: string): boolean {
-    const token = this.peek();
-    return token?.type === 'op' && token.text === text;
-  }
-
-  private sum(): RatioExpr {
-    let left = this.product();
-    while (this.isOp('+') || this.isOp('-')) {
-      const op = this.tokens[this.pos++].text;
-      const right = this.product();
-      left = op === '+' ? addRatio(left, right) : subRatio(left, right);
-    }
     return left;
   }
 
-  private product(): RatioExpr {
-    let left = this.unary();
-    for (;;) {
-      if (this.isOp('*')) {
-        this.pos++;
-        left = mulRatio(left, this.unary());
-      } else if (this.isOp('/')) {
-        this.pos++;
-        left = divRatio(left, this.unary());
-      } else if (this.startsOperand()) {
-        left = mulRatio(left, this.unary());
-      } else {
-        return left;
+  function parsePrefix(): Node {
+    const token = advance();
+
+    switch (token.type) {
+      case 'number':
+        return numberNode(token.value, decimalLiteralToRational(token.literal));
+      case 'identifier':
+        return parseIdentifier(token.name);
+      case 'lparen': {
+        const inner = parseExpression(0);
+        if (peek()?.type !== 'rparen') throw new MathError('Missing closing parenthesis', 'syntax');
+        pos += 1;
+        return inner;
       }
+      case 'operator':
+        if (token.op === '-' || token.op === '+') {
+          const arg = parseExpression(UNARY_POWER);
+          return token.op === '-' ? { type: 'unary', op: '-', arg } : arg;
+        }
+        throw new MathError(`"${token.op}" needs a number before it`, 'syntax');
+      default:
+        throw new MathError('Unexpected symbol in expression', 'syntax');
     }
   }
 
-  private startsOperand(): boolean {
-    const token = this.peek();
-    return token?.type === 'num' || token?.type === 'id' || (token?.type === 'op' && token.text === '(');
-  }
+  function parseIdentifier(name: string): Node {
+    if (peek()?.type === 'lparen') {
+      const definition = FUNCTIONS.get(name);
+      if (!definition) throw new MathError(`Unknown function "${name}"`, 'syntax');
+      pos += 1;
 
-  private unary(): RatioExpr {
-    if (this.isOp('-')) {
-      this.pos++;
-      const inner = this.unary();
-      return { num: negPoly(inner.num), den: inner.den };
+      const args: Node[] = [];
+      if (peek()?.type === 'rparen') {
+        pos += 1;
+      } else {
+        for (;;) {
+          args.push(parseExpression(0));
+          const separator = advance();
+          if (separator.type === 'rparen') break;
+          if (separator.type !== 'comma') throw new MathError('Missing closing parenthesis', 'syntax');
+        }
+      }
+
+      if (args.length < definition.minArgs || args.length > definition.maxArgs) {
+        throw new MathError(`${name} expects ${definition.minArgs === definition.maxArgs ? definition.minArgs : `${definition.minArgs} to ${definition.maxArgs}`} input(s)`, 'syntax');
+      }
+      return { type: 'call', name, args };
     }
-    if (this.isOp('+')) {
-      this.pos++;
-      return this.unary();
-    }
-    return this.power();
+
+    if (CONSTANT_NAMES.has(name)) return { type: 'constant', name };
+    if (FUNCTIONS.has(name)) throw new MathError(`"${name}" needs parentheses, such as ${name}(x)`, 'syntax');
+    throw new MathError(`Unknown name "${name}"`, 'syntax');
   }
 
-  private power(): RatioExpr {
-    const base = this.primary();
-    if (!this.isOp('^')) return base;
-    this.pos++;
-    const exponent = this.exponent();
-    return powRatio(base, exponent);
+  const ast = parseExpression(0);
+  if (pos < tokens.length) {
+    const leftover = tokens[pos];
+    throw new MathError(
+      leftover.type === 'rparen' ? 'Unmatched closing parenthesis' : 'Unexpected symbol in expression',
+      'syntax'
+    );
   }
+  return ast;
+}
 
-  private exponent(): number {
-    let sign = 1;
-    if (this.isOp('-')) {
-      sign = -1;
-      this.pos++;
-    }
-    const value = this.primary();
-    if (value.den.terms.length !== 1 || !isConstantRatio(value)) {
-      throw new AlgebraError('Exponents must be whole numbers', 'unsupported');
-    }
-    const number = value.num.terms[0]?.coef ?? ZERO;
-    if (number.denominator !== 1n) throw new AlgebraError('Exponents must be whole numbers', 'unsupported');
-    const exact = Number(number.numerator) * sign;
-    if (Math.abs(exact) > MAX_POWER) throw new AlgebraError(`Exponents above ${MAX_POWER} are not supported`, 'unsupported');
-    return exact;
+export function autoCloseParentheses(input: string): string {
+  let depth = 0;
+  for (const ch of input) {
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && depth > 0) depth -= 1;
   }
-
-  private primary(): RatioExpr {
-    const token = this.peek();
-    if (!token) throw new AlgebraError(`Expression is incomplete in "${this.source}"`, 'syntax');
-    this.pos++;
-    if (token.type === 'num') return constantRatio(parseNumber(token.text));
-    if (token.type === 'id') return { num: variablePoly(token.text), den: constantPoly(ONE) };
-    if (token.text === '(') {
-      const inner = this.sum();
-      if (!this.isOp(')')) throw new AlgebraError('Missing closing parenthesis', 'syntax');
-      this.pos++;
-      return inner;
-    }
-    throw new AlgebraError(`"${token.text}" needs a number or variable before or after it`, 'syntax');
-  }
-}
-
-function isConstantRatio(value: RatioExpr): boolean {
-  return variablesOf(value.num).length === 0 && variablesOf(value.den).length === 0;
-}
-
-function addRatio(a: RatioExpr, b: RatioExpr): RatioExpr {
-  return simplifyRatio({
-    num: addPoly(mulPoly(a.num, b.den), mulPoly(b.num, a.den)),
-    den: mulPoly(a.den, b.den),
-  });
-}
-
-function subRatio(a: RatioExpr, b: RatioExpr): RatioExpr {
-  return simplifyRatio({
-    num: subPoly(mulPoly(a.num, b.den), mulPoly(b.num, a.den)),
-    den: mulPoly(a.den, b.den),
-  });
-}
-
-function mulRatio(a: RatioExpr, b: RatioExpr): RatioExpr {
-  return simplifyRatio({ num: mulPoly(a.num, b.num), den: mulPoly(a.den, b.den) });
-}
-
-function divRatio(a: RatioExpr, b: RatioExpr): RatioExpr {
-  if (isZeroPoly(b.num)) throw new AlgebraError('Division by zero', 'domain');
-  return simplifyRatio({ num: mulPoly(a.num, b.den), den: mulPoly(a.den, b.num) });
-}
-
-function powRatio(base: RatioExpr, exponent: number): RatioExpr {
-  if (exponent >= 0) {
-    return simplifyRatio({ num: powPoly(base.num, exponent), den: powPoly(base.den, exponent) });
-  }
-  if (isZeroPoly(base.num)) throw new AlgebraError('Division by zero', 'domain');
-  return simplifyRatio({ num: powPoly(base.den, -exponent), den: powPoly(base.num, -exponent) });
-}
-
-export function parseAlgebra(source: string): RatioExpr {
-  return new Parser(tokenize(source), source).parse();
-}
-
-export function parsePolynomial(source: string): Poly {
-  const ratio = parseAlgebra(source);
-  if (variablesOf(ratio.den).length > 0) {
-    throw new AlgebraError('This operation needs an expression without a variable denominator', 'unsupported');
-  }
-  const divisor = ratio.den.terms[0]?.coef ?? ONE;
-  return mulPoly(ratio.num, constantPoly({ numerator: divisor.denominator, denominator: divisor.numerator }));
+  return input + ')'.repeat(depth);
 }

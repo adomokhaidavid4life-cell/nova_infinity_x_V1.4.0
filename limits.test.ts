@@ -1,165 +1,128 @@
 import { describe, expect, it } from 'vitest';
-import { parseExpression } from './expr';
-import { parseTarget, type Direction } from './bounds';
-import { computeLimit, type LimitResult } from './limits';
+import { estimateLimit, exactLimit, type LimitEstimate } from './limits';
+import { compileTerm } from './term';
 
-function limit(source: string, point: string, direction: Direction = 'both'): LimitResult {
-  return computeLimit(parseExpression(source), parseTarget(point), direction);
+const estimate = (source: string, start = 1): LimitEstimate => estimateLimit(compileTerm(source), start);
+
+function expectConverges(source: string, limit: number, tolerance: number, start = 1): void {
+  const result = estimate(source, start);
+  expect(result.kind).toBe('converges');
+  if (result.kind === 'converges') {
+    expect(Math.abs(result.value - limit)).toBeLessThan(tolerance);
+    expect(result.error).toBeGreaterThanOrEqual(0);
+  }
 }
 
-describe('rational limits at finite points', () => {
-  it('cancels a removable factor to find the value', () => {
-    const result = limit('(x^2-1)/(x-1)', '1');
-    expect(result.verdict).toBe('exists');
-    expect(result.summary).toContain('2');
+describe('numerical limit estimates', () => {
+  it.each([
+    ['1/n', 0, 1e-7],
+    ['n/(n+1)', 1, 1e-7],
+    ['(1+1/n)^n', Math.E, 1e-6],
+    ['n^(1/n)', 1, 1e-4],
+    ['sqrt(n+1) - sqrt(n)', 0, 1e-6],
+    ['(-1)^n/n', 0, 1e-6],
+    ['(2n^2+1)/(n^2+3n)', 2, 1e-6],
+    ['5', 5, 1e-12],
+    ['sin(1/n)', 0, 1e-6],
+    ['1/n^2', 0, 1e-8],
+    ['(1+2/n)^n', Math.exp(2), 1e-5],
+  ])('finds that %s tends to %f', (source, limit, tolerance) => {
+    expectConverges(source, limit as number, tolerance as number);
   });
 
-  it('gives the exact ratio when the denominator is nonzero', () => {
-    const result = limit('(x-2)/(x^2-4)', '2');
-    expect(result.verdict).toBe('exists');
-    expect(result.summary).toContain('1/4');
+  it('copes with terms that overflow for large n, such as factorials', () => {
+    expectConverges('n!/n^n', 0, 1e-10);
+    expectConverges('2^n/n!', 0, 1e-10);
+    expectConverges('1/n!', 0, 1e-10);
   });
 
-  it('returns +∞ from the right and −∞ from the left for 1/x at 0', () => {
-    expect(limit('1/x', '0', 'right').verdict).toBe('infinite');
-    expect(limit('1/x', '0', 'right').summary).toContain('+∞');
-    expect(limit('1/x', '0', 'left').summary).toContain('−∞');
+  it('finds divergence to infinity of either sign', () => {
+    expect(estimate('n')).toEqual({ kind: 'diverges', sign: 1 });
+    expect(estimate('-n^2')).toEqual({ kind: 'diverges', sign: -1 });
+    expect(estimate('ln(n)')).toEqual({ kind: 'diverges', sign: 1 });
+    expect(estimate('sqrt(n)')).toEqual({ kind: 'diverges', sign: 1 });
+    expect(estimate('2^n')).toEqual({ kind: 'diverges', sign: 1 });
+    expect(estimate('n^2 - n')).toEqual({ kind: 'diverges', sign: 1 });
   });
 
-  it('reports the two-sided limit of 1/x at 0 as not existing', () => {
-    const result = limit('1/x', '0');
-    expect(result.verdict).toBe('does-not-exist');
-    expect(result.sides).toHaveLength(2);
+  it('separates the limits of the even and odd terms of an oscillating sequence', () => {
+    const result = estimate('(-1)^n');
+    expect(result.kind).toBe('oscillates');
+    if (result.kind === 'oscillates') {
+      expect(result.even).toBeCloseTo(1, 6);
+      expect(result.odd).toBeCloseTo(-1, 6);
+    }
+    const shifted = estimate('(-1)^n', 2);
+    if (shifted.kind === 'oscillates') expect(shifted.even).toBeCloseTo(1, 6);
   });
 
-  it('gives the same infinity from both sides for an even power', () => {
-    expect(limit('1/x^2', '0').verdict).toBe('infinite');
+  it('reports other oscillation without claiming two limits', () => {
+    const result = estimate('sin(n)');
+    expect(result.kind).toBe('oscillates');
+    if (result.kind === 'oscillates') {
+      expect(result.even).toBeNull();
+      expect(result.spread).toBeGreaterThan(0.1);
+    }
+    expect(estimate('(-2)^n').kind).toBe('oscillates');
+    expect(estimate('(-1)^n + 1/n').kind).toBe('oscillates');
   });
 
-  it('reports a one-sided jump for x/x² at 0', () => {
-    expect(limit('x/x^2', '0').verdict).toBe('does-not-exist');
+  it('flags convergence that is too slow to estimate rather than quoting a misleading error bar', () => {
+    for (const source of ['1/ln(n)', '1/ln(ln(n))']) {
+      const result = estimate(source, 3);
+      expect(result.kind).toBe('converges');
+      if (result.kind === 'converges') expect(result.reliable).toBe(false);
+    }
   });
 
-  it('finds a limit at a point where the denominator vanishes from one side only', () => {
-    expect(limit('(x+1)/(x-2)', '2', 'right').summary).toContain('+∞');
-    expect(limit('(x+1)/(x-2)', '2', 'left').summary).toContain('−∞');
+  it('quotes an error bar that covers the true error for every well-behaved case', () => {
+    const cases: [string, number][] = [
+      ['1/n', 0], ['n/(n+1)', 1], ['(1+1/n)^n', Math.E], ['n^(1/n)', 1], ['sqrt(n+1) - sqrt(n)', 0], ['(2n^2+1)/(n^2+3n)', 2],
+      ['(1+2/n)^n', Math.exp(2)], ['ln(n)/n', 0], ['atan(n)', Math.PI / 2], ['1+1/sqrt(n)', 1], ['n/2^n', 0],
+    ];
+    for (const [source, truth] of cases) {
+      const result = estimate(source);
+      expect(result.kind).toBe('converges');
+      if (result.kind === 'converges') {
+        expect(result.reliable).toBe(true);
+        expect(Math.abs(result.value - truth)).toBeLessThanOrEqual(result.error);
+      }
+    }
   });
 
-  it('handles an irrational point by substitution', () => {
-    const result = limit('x^2+1', 'pi');
-    expect(result.verdict).toBe('exists');
+  it('says so when the formula is undefined', () => {
+    const result = estimate('ln(-n)');
+    expect(result.kind).toBe('unclear');
   });
 
-  it('treats a denominator that vanishes at pi from both sides as a non-existent limit', () => {
-    expect(limit('1/(x-pi)', 'pi').verdict).toBe('does-not-exist');
-  });
-});
-
-describe('limits at infinity', () => {
-  it('gives the ratio of leading coefficients for equal degrees', () => {
-    const result = limit('(2x^2+1)/(x^2-3)', '∞');
-    expect(result.verdict).toBe('exists');
-    expect(result.summary).toContain('2');
-  });
-
-  it('gives zero when the denominator has the higher degree', () => {
-    expect(limit('1/x^2', '∞').summary).toContain('0');
-  });
-
-  it('gives +∞ when the numerator has the higher degree and the sign is positive', () => {
-    expect(limit('x^3/(x+1)', '∞').verdict).toBe('infinite');
-  });
-
-  it('accounts for the sign of the infinite bound', () => {
-    expect(limit('x^3/(x+1)', '-∞').summary).toContain('+∞');
-    expect(limit('x^3/x^2', '-∞').summary).toContain('−∞');
-  });
-});
-
-describe('indeterminate forms and L\u2019Hôpital', () => {
-  it('finds sin(x)/x at 0 as 1 by L\u2019Hôpital', () => {
-    const result = limit('sin(x)/x', '0');
-    expect(result.verdict).toBe('exists');
-    expect(result.sides.every((s) => s.method === 'lhopital')).toBe(true);
-  });
-
-  it('finds (1 - cos x)/x² at 0 as one half after two applications', () => {
-    const result = limit('(1-cos(x))/x^2', '0');
-    expect(result.verdict).toBe('exists');
-    expect(result.steps.some((s) => s.includes('L\u2019Hôpital'))).toBe(true);
-  });
-
-  it('finds (e^x − 1)/x at 0 as 1', () => {
-    expect(limit('(exp(x)-1)/x', '0').verdict).toBe('exists');
-  });
-
-  it('applies L\u2019Hôpital at infinity for x/e^x', () => {
-    const result = limit('x/exp(x)', '∞');
-    expect(result.verdict).toBe('exists');
-    expect(result.summary).toContain('0');
-  });
-
-  it('rejects the rule when the derivative of the denominator is identically zero', () => {
-    expect(limit('sin(x)/0', '0').verdict).not.toBe('exists');
+  it('honours the starting index', () => {
+    expectConverges('1/(n-4)', 0, 1e-6, 5);
   });
 });
 
-describe('standard function limits', () => {
-  it('finds ln x → −∞ as x → 0 from the right', () => {
-    expect(limit('ln(x)', '0', 'right').summary).toContain('−∞');
+describe('symbolic limits of formulas in n', () => {
+  const exact = (source: string) => exactLimit(source, compileTerm(source));
+
+  it('finds exact finite limits', () => {
+    expect(exact('n/(n+1)')).toMatchObject({ kind: 'finite', text: '1', exact: true });
+    expect(exact('(2n^2+1)/(n^2+3n)')).toMatchObject({ kind: 'finite', text: '2' });
   });
 
-  it('finds ln x → +∞ as x → ∞', () => {
-    expect(limit('ln(x)', '∞').verdict).toBe('infinite');
+  it('does not pass a numerical estimate off as an exact limit', () => {
+    const result = exact('(1+1/n)^n');
+    if (result !== null) expect(result).toMatchObject({ kind: 'finite', exact: true });
   });
 
-  it('finds e^x → 0 as x → −∞', () => {
-    expect(limit('exp(x)', '-∞').summary).toContain('0');
+  it('finds infinite limits', () => {
+    expect(exact('n^2')).toEqual({ kind: 'infinite', sign: 1 });
   });
 
-  it('finds e^x → +∞ as x → +∞', () => {
-    expect(limit('exp(x)', '∞').verdict).toBe('infinite');
+  it('returns nothing for formulas the Calculus engine cannot read, such as factorials', () => {
+    expect(exact('n!/n^n')).toBeNull();
   });
 
-  it('finds arctan x → π/2 as x → ∞', () => {
-    expect(limit('atan(x)', '∞').verdict).toBe('exists');
-  });
-
-  it('reports no limit for sin x as x → ∞', () => {
-    expect(limit('sin(x)', '∞').verdict).toBe('does-not-exist');
-  });
-
-  it('reports no limit for sin(1/x) at 0', () => {
-    expect(limit('sin(1/x)', '0').verdict).toBe('does-not-exist');
-  });
-
-  it('reports the left-hand ln limit at 0 as undefined', () => {
-    expect(limit('ln(x)', '0', 'left').verdict).toBe('does-not-exist');
-  });
-});
-
-describe('two-sided agreement and disagreement', () => {
-  it('reports |x|/x at 0 as not existing because the sides differ', () => {
-    const result = limit('abs(x)/x', '0');
-    expect(result.verdict).toBe('does-not-exist');
-  });
-
-  it('finds x·sin(1/x) at 0 as 0 by the squeeze argument', () => {
-    const result = limit('x*sin(1/x)', '0');
-    expect(result.verdict).toBe('exists');
-    expect(result.summary).toContain('0');
-    expect(result.sides.every((s) => s.method !== 'numerical')).toBe(true);
-  });
-
-  it('finds x·ln x at 0 as 0 by rewriting to a quotient and applying L\u2019Hôpital', () => {
-    const result = limit('x*ln(x)', '0', 'right');
-    expect(result.verdict).toBe('exists');
-    expect(result.sides[0].method).toBe('lhopital');
-  });
-
-  it('finds x·sin(1/x) at 0 as 0 by the squeeze argument', () => {
-    const result = limit('x*sin(1/x)', '0');
-    expect(result.verdict).toBe('exists');
-    expect(result.summary).toContain('0');
+  it('never reports "does not exist", because the sequence may still converge', () => {
+    expect(exact('sin(pi*n)')).toBeNull();
+    expect(exact('(-1)^n')).toBeNull();
   });
 });

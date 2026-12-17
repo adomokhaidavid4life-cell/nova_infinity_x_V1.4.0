@@ -1,218 +1,204 @@
-import { type Rational } from '@/math/rational';
-import { AlgebraError } from './errors';
-import { ratAdd, ratMul, ratSub, ZERO, isZeroRat, approxRat, rat } from './polynomial';
-import { ratDiv, trimCoefficients } from './ratio';
+import { NumericsError } from './errors';
+import { formatNumber } from '@/math/format';
+import { formatSmall } from './format';
 
-export type Root =
-  | { readonly exact: true; readonly a: Rational; readonly b: Rational; readonly radicand: bigint }
-  | { readonly exact: false; readonly value: number };
+export type RootFunction = (x: number) => number;
+export type RootMethod = 'bisection' | 'newton' | 'secant';
 
-export interface RootEntry {
-  readonly root: Root;
-  readonly multiplicity: number;
+export interface RootRow {
+  readonly n: number;
+  /** Bracket ends (bisection) or the previous iterate (secant). */
+  readonly a: number | null;
+  readonly b: number | null;
+  readonly x: number;
+  readonly fx: number;
+  /** f′ at x for Newton's method, otherwise null. */
+  readonly dfx: number | null;
+  /** The next iterate, for Newton and secant. */
+  readonly next: number | null;
+  /** Bisection: half the bracket width, a guaranteed bound. Others: the size of the step taken. */
+  readonly error: number;
 }
 
-export interface RootAnalysis {
-  readonly roots: RootEntry[];
-  readonly exact: boolean;
+export interface RootRun {
+  readonly method: RootMethod;
+  readonly converged: boolean;
+  /** Best estimate of the root. */
+  readonly root: number;
+  readonly residual: number;
+  /** A guaranteed bound for bisection, a step-size estimate for the other methods. */
+  readonly error: number;
+  readonly errorKind: 'bound' | 'estimate';
+  readonly rows: readonly RootRow[];
+  readonly reason: string;
 }
 
-const MAX_ENUMERABLE = 1_000_000_000_000n;
-const RATIONAL_ROOT_ONLY = 1n;
+const MACHINE_LIMIT = 1e15;
+const num = formatNumber;
 
-export function rationalRoot(value: Rational): Root {
-  return { exact: true, a: value, b: ZERO, radicand: RATIONAL_ROOT_ONLY };
-}
-
-export function rootValue(root: Root): number {
-  return root.exact ? approxRat(root.a) + approxRat(root.b) * Math.sqrt(Number(root.radicand)) : root.value;
-}
-
-export function rootKey(root: Root): string {
-  return root.exact
-    ? `${root.a.numerator}/${root.a.denominator}|${root.b.numerator}/${root.b.denominator}|${root.radicand}`
-    : `approx:${root.value.toPrecision(12)}`;
-}
-
-function isqrt(n: bigint): bigint {
-  if (n < 2n) return n;
-  let x = n;
-  let y = (x + 1n) / 2n;
-  while (y < x) {
-    x = y;
-    y = (x + n / x) / 2n;
+export function bisection(f: RootFunction, a: number, b: number, tolerance: number, maxIterations: number): RootRun {
+  let low = Math.min(a, b);
+  let high = Math.max(a, b);
+  if (low === high) throw new NumericsError('The two ends of the bracket must be different numbers.');
+  const fLow = f(low);
+  const fHigh = f(high);
+  if (!Number.isFinite(fLow) || !Number.isFinite(fHigh)) {
+    throw new NumericsError(`f is undefined at ${!Number.isFinite(fLow) ? `a = ${num(low)}` : `b = ${num(high)}`}. Choose a bracket inside the domain of f.`);
   }
-  return x;
-}
-
-export function exactSquareRoot(value: Rational): Rational | null {
-  if (value.numerator < 0n) return null;
-  const top = isqrt(value.numerator);
-  const bottom = isqrt(value.denominator);
-  if (top * top !== value.numerator || bottom * bottom !== value.denominator) return null;
-  return rat(top, bottom);
-}
-
-function splitSquares(value: bigint): { outside: bigint; inside: bigint } {
-  let outside = 1n;
-  let inside = value;
-  for (let d = 2n; d * d <= inside && d <= 100_000n; d++) {
-    while (inside % (d * d) === 0n) {
-      outside *= d;
-      inside /= d * d;
-    }
+  if (fLow === 0 || fHigh === 0) {
+    const root = fLow === 0 ? low : high;
+    return { method: 'bisection', converged: true, root, residual: 0, error: 0, errorKind: 'bound', rows: [], reason: `f is exactly zero at the end of the bracket, x = ${num(root)}.` };
   }
-  return { outside, inside };
-}
-
-function quadraticRoots(a: Rational, b: Rational, c: Rational): RootEntry[] {
-  const discriminant = ratSub(ratMul(b, b), ratMul(rat(4n), ratMul(a, c)));
-  if (discriminant.numerator < 0n) return [];
-  const centre = ratDiv(ratMul(b, rat(-1n)), ratMul(rat(2n), a));
-  if (isZeroRat(discriminant)) return [{ root: rationalRoot(centre), multiplicity: 2 }];
-  const twoA = ratMul(rat(2n), a);
-  const sqrtExact = exactSquareRoot(discriminant);
-  if (sqrtExact) {
-    const offset = ratDiv(sqrtExact, twoA);
-    return [
-      { root: rationalRoot(ratAdd(centre, offset)), multiplicity: 1 },
-      { root: rationalRoot(ratSub(centre, offset)), multiplicity: 1 },
-    ];
+  if (Math.sign(fLow) === Math.sign(fHigh)) {
+    throw new NumericsError(
+      `f(a) = ${num(fLow)} and f(b) = ${num(fHigh)} have the same sign, so the bracket is not guaranteed to contain a root. Choose a and b where f changes sign.`
+    );
   }
-  const { outside, inside } = splitSquares(discriminant.numerator * discriminant.denominator);
-  const coef = ratDiv(rat(outside, discriminant.denominator), twoA);
-  const negated = { numerator: -coef.numerator, denominator: coef.denominator };
-  return [
-    { root: { exact: true, a: centre, b: coef, radicand: inside }, multiplicity: 1 },
-    { root: { exact: true, a: centre, b: negated, radicand: inside }, multiplicity: 1 },
-  ];
-}
 
-function evaluateExact(coefs: readonly Rational[], x: Rational): Rational {
-  let result = ZERO;
-  for (let i = coefs.length - 1; i >= 0; i--) result = ratAdd(ratMul(result, x), coefs[i]);
-  return result;
-}
+  const scale = Math.max(Math.abs(fLow), Math.abs(fHigh));
+  const rows: RootRow[] = [];
+  let signLow = Math.sign(fLow);
+  let last = { x: low, fx: fLow, error: high - low };
+  let reason = `Reached the maximum of ${maxIterations} iterations.`;
+  let converged = false;
 
-function deflate(coefs: readonly Rational[], r: Rational): Rational[] {
-  const n = coefs.length - 1;
-  const quotient: Rational[] = Array.from({ length: n }, () => ZERO);
-  quotient[n - 1] = coefs[n];
-  for (let k = n - 1; k >= 1; k--) quotient[k - 1] = ratAdd(coefs[k], ratMul(r, quotient[k]));
-  return quotient;
-}
-
-function divisors(value: bigint): bigint[] {
-  const n = value < 0n ? -value : value;
-  const found: bigint[] = [];
-  for (let d = 1n; d * d <= n; d++) {
-    if (n % d === 0n) {
-      found.push(d);
-      if (d * d !== n) found.push(n / d);
-    }
-  }
-  return found;
-}
-
-function findRationalRoot(coefs: readonly Rational[]): Rational | null {
-  let lcm = 1n;
-  for (const c of coefs) lcm = (lcm * c.denominator) / gcdBig(lcm, c.denominator);
-  const integers = coefs.map((c) => (c.numerator * (lcm / c.denominator)));
-  const constant = integers[0];
-  const leading = integers[integers.length - 1];
-  if (constant === 0n) return rat(0n);
-  if (absBig(constant) > MAX_ENUMERABLE || absBig(leading) > MAX_ENUMERABLE) return null;
-  for (const p of divisors(constant)) {
-    for (const q of divisors(leading)) {
-      for (const sign of [1n, -1n]) {
-        const candidate = rat(sign * p, q);
-        if (isZeroRat(evaluateExact(coefs, candidate))) return candidate;
-      }
-    }
-  }
-  return null;
-}
-
-function gcdBig(a: bigint, b: bigint): bigint {
-  let x = absBig(a);
-  let y = absBig(b);
-  while (y !== 0n) [x, y] = [y, x % y];
-  return x;
-}
-
-function absBig(value: bigint): bigint {
-  return value < 0n ? -value : value;
-}
-
-function numericRoots(coefs: readonly Rational[]): number[] {
-  const floats = coefs.map(approxRat);
-  const lead = floats[floats.length - 1];
-  const bound = 1 + Math.max(...floats.slice(0, -1).map((c) => Math.abs(c / lead)));
-  const evaluate = (x: number) => floats.reduceRight((acc, c) => acc * x + c, 0);
-  const steps = 4000;
-  const found: number[] = [];
-  let previousX = -bound;
-  let previousY = evaluate(previousX);
-  for (let i = 1; i <= steps; i++) {
-    const x = -bound + (2 * bound * i) / steps;
-    const y = evaluate(x);
-    if (y === 0) found.push(x);
-    else if (previousY !== 0 && Math.sign(previousY) !== Math.sign(y)) {
-      let lo = previousX;
-      let hi = x;
-      for (let k = 0; k < 200; k++) {
-        const mid = (lo + hi) / 2;
-        if (Math.sign(evaluate(mid)) === Math.sign(evaluate(lo))) lo = mid;
-        else hi = mid;
-      }
-      found.push((lo + hi) / 2);
-    }
-    previousX = x;
-    previousY = y;
-  }
-  return found;
-}
-
-function addEntry(entries: RootEntry[], root: Root, multiplicity: number): void {
-  const key = rootKey(root);
-  const existing = entries.find((entry) => rootKey(entry.root) === key);
-  if (existing) {
-    entries[entries.indexOf(existing)] = { root: existing.root, multiplicity: existing.multiplicity + multiplicity };
-  } else {
-    entries.push({ root, multiplicity });
-  }
-}
-
-export function analyseRoots(input: readonly Rational[]): RootAnalysis {
-  let coefs = trimCoefficients(input);
-  if (coefs.length === 0) throw new AlgebraError('Every value is a solution, so there are no specific roots', 'unsupported');
-  const entries: RootEntry[] = [];
-  let exact = true;
-  while (coefs.length > 1 && isZeroRat(coefs[0])) {
-    addEntry(entries, rationalRoot(ZERO), 1);
-    coefs = coefs.slice(1);
-  }
-  while (coefs.length > 1) {
-    const degree = coefs.length - 1;
-    if (degree === 1) {
-      addEntry(entries, rationalRoot(ratDiv(ratMul(coefs[0], rat(-1n)), coefs[1])), 1);
+  for (let n = 1; n <= maxIterations; n += 1) {
+    const mid = low + (high - low) / 2;
+    const fMid = f(mid);
+    if (!Number.isFinite(fMid)) throw new NumericsError(`f is undefined at x = ${num(mid)}. The bracket contains a point where f is not defined.`);
+    const halfWidth = (high - low) / 2;
+    rows.push({ n, a: low, b: high, x: mid, fx: fMid, dfx: null, next: null, error: fMid === 0 ? 0 : halfWidth });
+    last = { x: mid, fx: fMid, error: fMid === 0 ? 0 : halfWidth };
+    if (fMid === 0) {
+      converged = true;
+      reason = `f is exactly zero at x = ${num(mid)}.`;
       break;
     }
-    if (degree === 2) {
-      for (const entry of quadraticRoots(coefs[2], coefs[1], coefs[0])) addEntry(entries, entry.root, entry.multiplicity);
+    if (halfWidth <= tolerance) {
+      converged = true;
+      reason = `The bracket is narrower than ${formatSmall(2 * tolerance)}, so the midpoint is within ${formatSmall(tolerance)} of a root.`;
       break;
     }
-    const candidate = findRationalRoot(coefs);
-    if (candidate) {
-      addEntry(entries, rationalRoot(candidate), 1);
-      coefs = trimCoefficients(deflate(coefs, candidate));
-      continue;
+    if (mid === low || mid === high) {
+      converged = true;
+      reason = 'The bracket cannot be narrowed further in double precision.';
+      break;
     }
-    exact = false;
-    for (const value of numericRoots(coefs)) addEntry(entries, { exact: false, value }, 1);
-    break;
+    if (Math.sign(fMid) === signLow) {
+      low = mid;
+      signLow = Math.sign(fMid);
+    } else {
+      high = mid;
+    }
   }
-  entries.sort((x, y) => rootValue(x.root) - rootValue(y.root));
-  return { roots: entries, exact };
+
+  if (converged && Math.abs(last.fx) > scale) {
+    return {
+      method: 'bisection',
+      converged: false,
+      root: last.x,
+      residual: Math.abs(last.fx),
+      error: last.error,
+      errorKind: 'bound',
+      rows,
+      reason: `|f| grows to ${formatSmall(Math.abs(last.fx))} at the final point, so the sign change comes from a pole or a jump in f, not from a root.`,
+    };
+  }
+  return { method: 'bisection', converged, root: last.x, residual: Math.abs(last.fx), error: last.error, errorKind: 'bound', rows, reason };
 }
 
+export function newton(f: RootFunction, df: RootFunction, x0: number, tolerance: number, maxIterations: number): RootRun {
+  const rows: RootRow[] = [];
+  let x = x0;
+  let reason = `Reached the maximum of ${maxIterations} iterations.`;
+  let converged = false;
+  let error = Number.POSITIVE_INFINITY;
+  let root = x0;
+
+  for (let n = 1; n <= maxIterations; n += 1) {
+    const fx = f(x);
+    if (!Number.isFinite(fx)) {
+      reason = `f is undefined at x = ${num(x)}.`;
+      break;
+    }
+    const dfx = df(x);
+    if (!Number.isFinite(dfx) || dfx === 0) {
+      rows.push({ n, a: null, b: null, x, fx, dfx: Number.isFinite(dfx) ? dfx : null, next: null, error: Number.NaN });
+      reason = `f′(x) is ${dfx === 0 ? 'zero' : 'undefined'} at x = ${num(x)}, so the Newton step cannot be taken. Try a different starting value.`;
+      root = x;
+      break;
+    }
+    const step = fx / dfx;
+    const next = x - step;
+    error = Math.abs(step);
+    rows.push({ n, a: null, b: null, x, fx, dfx, next, error });
+    root = next;
+    if (!Number.isFinite(next) || Math.abs(next) > MACHINE_LIMIT) {
+      reason = 'The iterates are running off to infinity. Try a starting value closer to the root.';
+      break;
+    }
+    if (error <= tolerance) {
+      converged = true;
+      reason = `The last step, ${formatSmall(error)}, is no larger than the tolerance ${formatSmall(tolerance)}.`;
+      break;
+    }
+    if (rows.length >= 3 && Math.abs(next - rows[rows.length - 3].x) <= 1e-12 * (1 + Math.abs(next)) && Math.abs(next - x) > tolerance) {
+      reason = 'The iterates are cycling between the same values and will not converge from this start.';
+      break;
+    }
+    x = next;
+  }
+
+  const residual = Math.abs(f(root));
+  return { method: 'newton', converged, root, residual: Number.isFinite(residual) ? residual : Number.NaN, error, errorKind: 'estimate', rows, reason };
+}
+
+export function secant(f: RootFunction, x0: number, x1: number, tolerance: number, maxIterations: number): RootRun {
+  if (x0 === x1) throw new NumericsError('The two starting values must be different.');
+  const rows: RootRow[] = [];
+  let previous = x0;
+  let current = x1;
+  let fPrevious = f(previous);
+  let fCurrent = f(current);
+  if (!Number.isFinite(fPrevious) || !Number.isFinite(fCurrent)) {
+    throw new NumericsError(`f is undefined at ${!Number.isFinite(fPrevious) ? `x0 = ${num(previous)}` : `x1 = ${num(current)}`}. Choose starting values inside the domain of f.`);
+  }
+  let reason = `Reached the maximum of ${maxIterations} iterations.`;
+  let converged = false;
+  let error = Number.POSITIVE_INFINITY;
+  let root = current;
+
+  for (let n = 1; n <= maxIterations; n += 1) {
+    if (fCurrent === fPrevious) {
+      rows.push({ n, a: previous, b: null, x: current, fx: fCurrent, dfx: null, next: null, error: Number.NaN });
+      reason = `f(x) has the same value at both of the last two points (${num(fCurrent)}), so the secant line is horizontal. Try different starting values.`;
+      root = current;
+      break;
+    }
+    const next = current - (fCurrent * (current - previous)) / (fCurrent - fPrevious);
+    error = Math.abs(next - current);
+    rows.push({ n, a: previous, b: null, x: current, fx: fCurrent, dfx: null, next, error });
+    root = next;
+    if (!Number.isFinite(next) || Math.abs(next) > MACHINE_LIMIT) {
+      reason = 'The iterates are running off to infinity. Try starting values closer to the root.';
+      break;
+    }
+    if (error <= tolerance) {
+      converged = true;
+      reason = `The last step, ${formatSmall(error)}, is no larger than the tolerance ${formatSmall(tolerance)}.`;
+      break;
+    }
+    const fNext = f(next);
+    if (!Number.isFinite(fNext)) {
+      reason = `f is undefined at x = ${num(next)}.`;
+      break;
+    }
+    previous = current;
+    fPrevious = fCurrent;
+    current = next;
+    fCurrent = fNext;
+  }
+
+  const residual = Math.abs(f(root));
+  return { method: 'secant', converged, root, residual: Number.isFinite(residual) ? residual : Number.NaN, error, errorKind: 'estimate', rows, reason };
+}

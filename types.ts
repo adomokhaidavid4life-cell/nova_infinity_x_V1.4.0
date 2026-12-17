@@ -1,21 +1,31 @@
-import type { ProductCode } from '@/config/products';
+import type { ResultLine } from '@/algebra/result';
+import type { PlotSpec, ResultTable } from '@/plot/types';
 
-export interface AccountUser { id: string; email: string; displayName: string | null; createdAt: string; }
-export interface AuthResponse { user: AccountUser; }
+export type SeriesOperation = 'sequence' | 'series' | 'recurrence';
 
-export type EntitlementStatus = 'pending' | 'active' | 'expired' | 'revoked' | 'refunded';
+export const SERIES_OPERATIONS: readonly SeriesOperation[] = ['sequence', 'series', 'recurrence'];
 
-export interface EntitlementSummary {
-  id: string;
-  productCode: ProductCode;
-  productName: string;
-  status: EntitlementStatus;
-  active: boolean;
-  expiresAt: string | null;
-  reason: string | null;
+export const SERIES_LABELS: Record<SeriesOperation, string> = {
+  sequence: 'Sequence',
+  series: 'Series',
+  recurrence: 'Recurrence',
+};
+
+export interface SeriesInputs {
+  /** aₙ as a formula in n, for the sequence and series operations. */
+  readonly term: string;
+  readonly start: string;
+  readonly count: string;
+  /** f in aₙ₊₁ = f(aₙ), written in x. */
+  readonly recurrence: string;
+  readonly initial: string;
 }
 
-export interface AccountState {
-  access: { hosted: boolean; source: boolean };
-  entitlements: EntitlementSummary[];
+export interface SeriesResult {
+  readonly title: string;
+  readonly lines: readonly ResultLine[];
+  readonly steps: readonly string[];
+  readonly notes: readonly string[];
+  readonly table: ResultTable | null;
+  readonly plots: readonly PlotSpec[];
 }

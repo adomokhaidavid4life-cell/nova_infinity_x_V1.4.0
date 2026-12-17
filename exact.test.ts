@@ -1,91 +1,82 @@
 import { describe, expect, it } from 'vitest';
-import {
-  G_ONE,
-  gAdd,
-  gConj,
-  gDiv,
-  gMul,
-  gNormSquared,
-  gPowInt,
-  gSqrt,
-  gaussian,
-  rat,
-} from './exact';
-import { formatExactComplex } from './format';
-import { parseComplex } from './parse';
+import { evaluateDetailed, formatRational, type Evaluated } from '@/math';
 
-const i = gaussian(rat(0n), rat(1n));
-const z = (re: bigint, im: bigint) => gaussian(rat(re), rat(im));
+const deg = { angle: 'deg' } as const;
 
-describe('exact Gaussian rationals', () => {
-  it('gives i squared equal to -1', () => {
-    expect(gMul(i, i)).toEqual(z(-1n, 0n));
+function exactOf(expression: string): string | null {
+  const result: Evaluated = evaluateDetailed(expression, deg);
+  return result.exact ? formatRational(result.exact) : null;
+}
+
+describe('exact rational results', () => {
+  it.each([
+    ['1/3', '1/3'],
+    ['22/7', '22/7'],
+    ['1/3+1/6', '1/2'],
+    ['0.1+0.2', '3/10'],
+    ['0.1*3', '3/10'],
+    ['2^-2', '1/4'],
+    ['(-2)^3', '-8'],
+    ['(1/3)*3', '1'],
+    ['1.5E3', '1500'],
+    ['2E-3', '1/500'],
+    ['5!', '120'],
+    ['4!^2', '576'],
+    ['-(3/4)', '-3/4'],
+    ['1/-4', '-1/4'],
+    ['6/4', '3/2'],
+    ['0/5', '0'],
+  ])('%s is exactly %s', (expression, expected) => {
+    expect(exactOf(expression)).toBe(expected);
   });
 
-  it('gives z times its conjugate equal to |z|^2', () => {
-    const value = z(3n, 4n);
-    expect(gMul(value, gConj(value))).toEqual(gaussian(rat(25n), rat(0n)));
-    expect(gNormSquared(value)).toEqual(rat(25n));
+  it.each(['sin(30)', '2^0.5', 'sqrt(4)', 'ans', 'pi', 'e*2', 'log(100)'])(
+    '%s has no exact form',
+    (expression) => {
+      expect(evaluateDetailed(expression, { angle: 'deg', ans: 4, memory: 0 }).exact).toBeNull();
+    }
+  );
+
+  it('reports the decimal value alongside the exact fraction', () => {
+    const result = evaluateDetailed('1/3', deg);
+    expect(result.value).toBeCloseTo(1 / 3, 15);
+    expect(formatRational(result.exact!)).toBe('1/3');
   });
 
-  it('adds, multiplies, and divides exactly', () => {
-    expect(gAdd(z(3n, 4n), z(1n, -2n))).toEqual(z(4n, 2n));
-    expect(gMul(z(3n, 4n), z(1n, -2n))).toEqual(z(11n, -2n));
-    expect(gDiv(z(3n, 4n), z(1n, -2n))).toEqual(z(-1n, 2n));
+  it('keeps exact results for large integers within the size limit', () => {
+    expect(exactOf('2^100')).toBe('1267650600228229401496703205376');
+    expect(evaluateDetailed('170!', deg).exact).not.toBeNull();
+  });
+  it('drops the exact form when the value grows beyond the size limit', () => {
+    expect(evaluateDetailed('2^1000', deg).exact).toBeNull();
+    expect(evaluateDetailed('2^1000', deg).value).toBeGreaterThan(1e300);
+  });
+});
+
+describe('percentages', () => {
+  it.each([
+    ['50%', 0.5],
+    ['12.5%', 0.125],
+    ['200*10%', 20],
+    ['200+10%', 220],
+    ['200-10%', 180],
+    ['80+25%', 100],
+    ['2+3%', 2.06],
+    ['(200+10)%', 2.1],
+    ['200%', 2],
+  ])('%s = %s', (expression, expected) => {
+    expect(evaluateDetailed(expression, deg).value).toBeCloseTo(expected, 12);
   });
 
-  it('raises to integer powers exactly, including negative powers', () => {
-    const onePlusI = z(1n, 1n);
-    expect(gPowInt(onePlusI, 2)).toEqual(z(0n, 2n));
-    expect(gPowInt(onePlusI, 8)).toEqual(z(16n, 0n));
-    expect(gPowInt(onePlusI, -2)).toEqual(gaussian(rat(0n), rat(-1n, 2n)));
-    expect(gPowInt(i, 4)).toEqual(G_ONE);
-    expect(gPowInt(z(0n, 0n), 0)).toEqual(G_ONE);
+  it('keeps percentages exact', () => {
+    expect(exactOf('200+10%')).toBe('220');
+    expect(exactOf('50%')).toBe('1/2');
   });
+});
 
-  it('refuses division by zero', () => {
-    expect(() => gDiv(z(1n, 0n), z(0n, 0n))).toThrow(/Division by zero/);
-    expect(() => gPowInt(z(0n, 0n), -1)).toThrow(/negative power/);
-  });
-
-  it('takes exact square roots when they exist', () => {
-    expect(gSqrt(z(3n, 4n))).toEqual(z(2n, 1n));
-    expect(gSqrt(z(-4n, 0n))).toEqual(z(0n, 2n));
-    expect(gSqrt(z(-1n, 0n))).toEqual(i);
-    expect(gSqrt(z(0n, 2n))).toEqual(z(1n, 1n));
-    expect(gSqrt(z(0n, -2n))).toEqual(z(1n, -1n));
-  });
-
-  it('returns null when no exact square root exists', () => {
-    expect(gSqrt(z(2n, 0n))).toBeNull();
-    expect(gSqrt(z(1n, 1n))).toBeNull();
-  });
-
-  it('writes exact values in readable form', () => {
-    expect(formatExactComplex(z(3n, 4n))).toBe('3 + 4i');
-    expect(formatExactComplex(z(3n, -4n))).toBe('3 - 4i');
-    expect(formatExactComplex(z(0n, -1n))).toBe('-i');
-    expect(formatExactComplex(z(0n, 0n))).toBe('0');
-    expect(formatExactComplex(gaussian(rat(-3n, 4n), rat(-2n)))).toBe('-3/4 - 2i');
-    expect(formatExactComplex(z(5n, 0n))).toBe('5');
-  });
-
-  it('parses complex text in the a + bi form', () => {
-    expect(parseComplex('3 + 4i')).toEqual(z(3n, 4n));
-    expect(parseComplex('-2i')).toEqual(z(0n, -2n));
-    expect(parseComplex('i')).toEqual(i);
-    expect(parseComplex('-i')).toEqual(z(0n, -1n));
-    expect(parseComplex('5')).toEqual(z(5n, 0n));
-    expect(parseComplex('1+i')).toEqual(z(1n, 1n));
-    expect(parseComplex('2.5 - 0.5i')).toEqual(gaussian(rat(5n, 2n), rat(-1n, 2n)));
-    expect(parseComplex('3/4 + 1/2 i')).toEqual(gaussian(rat(3n, 4n), rat(1n, 2n)));
-    expect(parseComplex('z = 2*i')).toEqual(z(0n, 2n));
-  });
-
-  it('rejects text that is not a complex number', () => {
-    expect(() => parseComplex('abc')).toThrow(/complex number/);
-    expect(() => parseComplex('')).toThrow(/complex number/);
-    expect(() => parseComplex('3 +')).toThrow(/complex number/);
-    expect(() => parseComplex('1/0')).toThrow(/denominator/);
+describe('memory constant', () => {
+  it('uses the stored memory value in expressions', () => {
+    expect(evaluateDetailed('mem+1', { angle: 'deg', memory: 4 }).value).toBe(5);
+    expect(evaluateDetailed('mem', { angle: 'deg' }).value).toBe(0);
   });
 });
