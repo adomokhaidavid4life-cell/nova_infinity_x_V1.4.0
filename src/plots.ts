@@ -1,88 +1,131 @@
 import { sampleFunction } from '@/graphing/sampling';
-import { extent, padRange, robustYRange, sketchCurve, type NumericFunction } from '@/plot/range';
-import { PLOT_COLORS, type PlotPoint, type PlotSpec } from '@/plot/types';
-import type { FixedPoint } from './recurrence';
+import { log10Error } from './convergence';
+import { padRange, sketchCurve, type NumericFunction } from '@/plot/range';
+import { PLOT_COLORS, type PlotLayer, type PlotPoint, type PlotSpec } from '@/plot/types';
+import type { AdaptivePanel } from './quadrature';
+import type { RootRun } from './roots';
 
-function pointsRange(points: readonly PlotPoint[], extraY: readonly number[] = []): { xMin: number; xMax: number; yMin: number; yMax: number } {
-  const xs = extent(points.map((point) => point.x)) ?? [0, 1];
-  const [yMin, yMax] = padRange(...(extent([...points.map((point) => point.y), ...extraY]) ?? ([0, 1] as [number, number])), 0.12);
-  const [xMin, xMax] = padRange(xs[0], xs[1], 0.04);
-  return { xMin, xMax, yMin, yMax };
-}
+const MAX_MARKED_ITERATES = 8;
 
-/** Terms aₙ as dots, with a dashed line at the limit when there is one. */
-export function termsPlot(points: readonly PlotPoint[], limit: number | null, yLabel = 'aₙ'): PlotSpec {
-  const range = pointsRange(points, limit === null ? [] : [limit]);
+function curveSpec(title: string, f: NumericFunction, xMin: number, xMax: number, extra: (yMin: number, yMax: number) => PlotLayer[], legend: PlotSpec['legend']): PlotSpec {
+  const { yMin, yMax, segments } = sketchCurve(f, xMin, xMax);
   return {
-    title: 'Terms',
-    xLabel: 'n',
-    yLabel,
-    ...range,
-    layers: [
-      ...(limit === null ? [] : [{ kind: 'hline' as const, y: limit, color: PLOT_COLORS.green, dash: '5 4' }]),
-      { kind: 'points', points, color: PLOT_COLORS.curve, radius: 3.5 },
-    ],
-    legend: [{ label: yLabel, color: PLOT_COLORS.curve }, ...(limit === null ? [] : [{ label: 'limit', color: PLOT_COLORS.green }])],
-  };
-}
-
-/** Partial sums Sₙ, joined by a line, with a dashed line at the sum when it is known. */
-export function partialSumsPlot(points: readonly PlotPoint[], sum: number | null): PlotSpec {
-  const range = pointsRange(points, sum === null ? [] : [sum]);
-  return {
-    title: 'Partial sums',
-    xLabel: 'n',
-    yLabel: 'Sₙ',
-    ...range,
-    layers: [
-      ...(sum === null ? [] : [{ kind: 'hline' as const, y: sum, color: PLOT_COLORS.green, dash: '5 4' }]),
-      { kind: 'line', segments: [points], color: PLOT_COLORS.violet, width: 1.5 },
-      { kind: 'points', points, color: PLOT_COLORS.violet, radius: 2.5 },
-    ],
-    legend: [{ label: 'Sₙ', color: PLOT_COLORS.violet }, ...(sum === null ? [] : [{ label: 'sum', color: PLOT_COLORS.green }])],
-  };
-}
-
-const COBWEB_STEPS = 40;
-
-/** y = f(x), the line y = x, and the path an orbit takes between them. Fixed points are marked. */
-export function cobwebPlot(f: NumericFunction, orbit: readonly number[], fixedPoints: readonly FixedPoint[]): PlotSpec {
-  const shown = orbit.slice(0, COBWEB_STEPS + 1).filter((value) => Number.isFinite(value) && Math.abs(value) < 1e6);
-  const nearby = fixedPoints.map((point) => point.x).filter((x) => Number.isFinite(x));
-  const extentX = extent([...shown, ...nearby.filter((x) => shown.length === 0 || (x >= Math.min(...shown) - 2 && x <= Math.max(...shown) + 2))]) ?? [-1, 1];
-  const [xMin, xMax] = padRange(extentX[0], extentX[1], 0.2);
-  const curve = sketchCurve(f, xMin, xMax, false);
-  const [yLow, yHigh] = robustYRange([curve.yMin, curve.yMax, xMin, xMax]);
-  const yMin = Math.min(curve.yMin, xMin, yLow);
-  const yMax = Math.max(curve.yMax, xMax, yHigh);
-  const path: PlotPoint[] = [{ x: orbit[0], y: 0 }];
-  for (let k = 0; k < Math.min(orbit.length - 1, COBWEB_STEPS); k += 1) {
-    path.push({ x: orbit[k], y: orbit[k + 1] }, { x: orbit[k + 1], y: orbit[k + 1] });
-  }
-  return {
-    title: 'Cobweb diagram',
+    title,
     xLabel: 'x',
     yLabel: 'y',
     xMin,
     xMax,
     yMin,
     yMax,
-    layers: [
-      { kind: 'line', segments: [[{ x: xMin, y: xMin }, { x: xMax, y: xMax }]], color: PLOT_COLORS.muted, width: 1.25, dash: '5 4' },
-      { kind: 'line', segments: sampleFunction(f, xMin, xMax, yMin, yMax, 600), color: PLOT_COLORS.curve, width: 2.25 },
-      { kind: 'line', segments: [path.filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y))], color: PLOT_COLORS.accent, width: 1.25 },
-      {
-        kind: 'points',
-        points: fixedPoints.filter((point) => point.x >= xMin && point.x <= xMax).map((point) => ({ x: point.x, y: point.x })),
-        color: PLOT_COLORS.green,
-        radius: 4,
-      },
-    ],
-    legend: [
-      { label: 'y = f(x)', color: PLOT_COLORS.curve },
-      { label: 'y = x', color: PLOT_COLORS.muted },
-      { label: 'orbit', color: PLOT_COLORS.accent },
-      { label: 'fixed point', color: PLOT_COLORS.green },
-    ],
+    layers: [{ kind: 'line', segments, color: PLOT_COLORS.curve, width: 2.25 }, ...extra(yMin, yMax)],
+    legend: [{ label: 'f(x)', color: PLOT_COLORS.curve }, ...legend],
   };
+}
+
+/** The curve with the bracket or the iterates of a root-finding run marked on it. */
+export function rootPlot(f: NumericFunction, run: RootRun, bracket: { a: number; b: number } | null): PlotSpec {
+  const marked = run.rows.slice(0, MAX_MARKED_ITERATES);
+  let xMin: number;
+  let xMax: number;
+  if (bracket) {
+    [xMin, xMax] = padRange(Math.min(bracket.a, bracket.b), Math.max(bracket.a, bracket.b), 0.1);
+  } else {
+    const xs = [...marked.flatMap((row) => [row.x, row.next ?? row.x]), run.root].filter((value) => Number.isFinite(value));
+    [xMin, xMax] = padRange(Math.min(...xs), Math.max(...xs), 0.2);
+    if (xMax - xMin < 1e-3) [xMin, xMax] = [run.root - 1, run.root + 1];
+  }
+  return curveSpec(
+    run.method === 'bisection' ? 'Bracket and midpoints' : run.method === 'newton' ? 'Tangent steps' : 'Secant steps',
+    f,
+    xMin,
+    xMax,
+    () => {
+      const layers: PlotLayer[] = [];
+      if (bracket) {
+        layers.push({ kind: 'vline', x: Math.min(bracket.a, bracket.b), color: PLOT_COLORS.muted, dash: '4 4' });
+        layers.push({ kind: 'vline', x: Math.max(bracket.a, bracket.b), color: PLOT_COLORS.muted, dash: '4 4' });
+      }
+      if (run.method !== 'bisection') {
+        for (const row of marked) {
+          if (row.next === null || !Number.isFinite(row.fx)) continue;
+          const start: PlotPoint = run.method === 'secant' && row.a !== null ? { x: row.a, y: f(row.a) } : { x: row.x, y: 0 };
+          const path: PlotPoint[] = [start, { x: row.x, y: row.fx }, { x: row.next, y: 0 }];
+          if (path.every((point) => Number.isFinite(point.x) && Number.isFinite(point.y))) layers.push({ kind: 'line', segments: [path], color: PLOT_COLORS.accent, width: 1.25 });
+        }
+      }
+      layers.push({ kind: 'points', points: marked.filter((row) => Number.isFinite(row.fx)).map((row) => ({ x: row.x, y: row.fx })), color: PLOT_COLORS.accent, radius: 3.5 });
+      if (run.converged) layers.push({ kind: 'vline', x: run.root, color: PLOT_COLORS.green, dash: '2 3' });
+      return layers;
+    },
+    [
+      { label: run.method === 'bisection' ? 'midpoints' : 'iterates', color: PLOT_COLORS.accent },
+      ...(run.converged ? [{ label: 'root', color: PLOT_COLORS.green }] : []),
+    ]
+  );
+}
+
+/** log10 of the error against the iteration number, which shows the order of convergence as the slope. */
+export function convergencePlot(run: RootRun): PlotSpec | null {
+  const points = run.rows.filter((row) => Number.isFinite(row.error) && row.error > 0).map((row) => ({ x: row.n, y: log10Error(row.error) }));
+  if (points.length < 2) return null;
+  const [yMin, yMax] = padRange(Math.min(...points.map((point) => point.y)), Math.max(...points.map((point) => point.y)), 0.12);
+  return {
+    title: 'Convergence',
+    xLabel: 'iteration',
+    yLabel: 'log₁₀ error',
+    xMin: 1,
+    xMax: Math.max(2, points[points.length - 1].x),
+    yMin,
+    yMax,
+    layers: [
+      { kind: 'line', segments: [points], color: PLOT_COLORS.violet, width: 1.75 },
+      { kind: 'points', points, color: PLOT_COLORS.violet, radius: 3 },
+    ],
+    legend: [{ label: run.errorKind === 'bound' ? 'error bound' : 'step size', color: PLOT_COLORS.violet }],
+  };
+}
+
+export interface QuadratureDrawing {
+  /** x-values of panel edges to mark, already limited to a drawable number. */
+  readonly edges: readonly number[];
+  /** Points of the rule on the curve. */
+  readonly nodes?: readonly PlotPoint[];
+  /** Join the nodes with straight lines, as the trapezoid rule does. */
+  readonly connectNodes?: boolean;
+}
+
+/** The curve over [a, b] with the area under it shaded, plus whatever the rule contributes. */
+export function areaPlot(f: NumericFunction, a: number, b: number, drawing: QuadratureDrawing): PlotSpec {
+  const [xMin, xMax] = padRange(a, b, 0.08);
+  return curveSpec(
+    'Area under the curve',
+    f,
+    xMin,
+    xMax,
+    (yMin, yMax) => {
+      const layers: PlotLayer[] = [];
+      for (const segment of sampleFunction(f, a, b, yMin, yMax, 400)) {
+        layers.push({ kind: 'fill', points: [{ x: segment[0].x, y: 0 }, ...segment, { x: segment[segment.length - 1].x, y: 0 }], color: PLOT_COLORS.curve, opacity: 0.14 });
+      }
+      for (const edge of drawing.edges) layers.push({ kind: 'vline', x: edge, color: PLOT_COLORS.muted, dash: '2 3' });
+      if (drawing.nodes && drawing.nodes.length > 1) {
+        if (drawing.connectNodes) layers.push({ kind: 'line', segments: [drawing.nodes], color: PLOT_COLORS.accent, width: 1.5 });
+        layers.push({ kind: 'points', points: drawing.nodes, color: PLOT_COLORS.accent, radius: 2.5 });
+      }
+      return layers;
+    },
+    drawing.nodes ? [{ label: 'rule nodes', color: PLOT_COLORS.accent }] : []
+  );
+}
+
+export const MAX_DRAWN_PANELS = 64;
+
+export function edgesOf(a: number, b: number, panels: number): number[] {
+  if (panels > MAX_DRAWN_PANELS) return [];
+  return Array.from({ length: panels - 1 }, (_, i) => a + ((i + 1) * (b - a)) / panels);
+}
+
+export function adaptiveEdges(panels: readonly AdaptivePanel[]): number[] {
+  if (panels.length > 160) return [];
+  return panels.slice(1).map((panel) => panel.a);
 }

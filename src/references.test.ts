@@ -1,40 +1,53 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeSeries } from './analysis';
-import { estimateSum } from './estimate';
-import { REFERENCE_SUMS, UNSUMMABLE_REFERENCES } from './references';
-import { compileTerm } from './term';
+import { evalAt } from '@/calculus/evaluate';
+import { parseExpression } from '@/calculus/expr';
+import { adaptiveSimpson, romberg, runFixedRule } from './quadrature';
+import { REFERENCE_INTEGRALS } from './references';
 
-function summarize(source: string, start: number) {
-  const a = compileTerm(source);
-  const analysis = analyzeSeries(source, a, start);
-  return { analysis, sum: estimateSum(a, start, analysis) };
+const rounding = (truth: number) => 1e-13 * Math.max(1, Math.abs(truth));
+
+/** true error ÷ estimated error, or null when both are at rounding level and there is nothing to compare. */
+function ratio(value: number, estimate: number, truth: number): number | null {
+  const error = Math.abs(value - truth);
+  if (error < rounding(truth) && estimate < rounding(truth)) return null;
+  return error / Math.max(estimate, rounding(truth));
 }
 
-describe('series sums against mpmath references', () => {
-  it.each(REFERENCE_SUMS.map((row) => [...row]))('sums %s from n = %d to the reference value', (source, start, reference) => {
-    const { analysis, sum } = summarize(source as string, start as number);
-    expect(analysis.verdict.startsWith('converges')).toBe(true);
-    expect(sum.kind).toBe('sum');
-    if (sum.kind === 'sum') {
-      const truth = reference as number;
-      const actual = Math.abs(sum.value - truth);
-      // The quoted error bar must cover the true error, and the sum must be accurate to at least 6 significant digits.
-      expect(actual).toBeLessThanOrEqual(Math.max(sum.error, 1e-15 * Math.abs(truth)) * 1.0001);
-      expect(actual).toBeLessThan(1e-6 * Math.max(1, Math.abs(truth)));
+describe('integration error estimates against mpmath references', () => {
+  const cases = REFERENCE_INTEGRALS.map(([source, a, b, truth]) => {
+    const expr = parseExpression(source);
+    return { source, a, b, truth, f: (x: number) => evalAt(expr, x) };
+  });
+
+  it('has enough integrals to mean something', () => {
+    expect(cases.length).toBeGreaterThanOrEqual(50);
+  });
+
+  it.each([16, 64])('estimates the trapezoid and Simpson errors within a factor of 2 with %d panels', (panels) => {
+    for (const rule of ['trapezoid', 'simpson'] as const) {
+      for (const { source, a, b, truth, f } of cases) {
+        const run = runFixedRule(rule, f, a, b, panels as number);
+        const r = ratio(run.value, run.errorEstimate, truth);
+        if (r !== null) expect(r, `${rule} ${panels} panels: ${source} on [${a}, ${b}]`).toBeLessThan(2);
+      }
     }
   });
 
-  it.each(UNSUMMABLE_REFERENCES.map((row) => [...row]))('declines to quote a sum for %s from n = %d, which converges too slowly', (source, start, reference) => {
-    const { analysis, sum } = summarize(source as string, start as number);
-    expect(analysis.verdict).toBe('converges');
-    expect(sum.kind).toBe('partial');
-    if (sum.kind === 'partial') expect(Math.abs(sum.value - (reference as number))).toBeGreaterThan(1e-4);
+  it('reaches the requested accuracy with adaptive Simpson and never underestimates its error by more than 5%', () => {
+    for (const { source, a, b, truth, f } of cases) {
+      const run = adaptiveSimpson(f, a, b, 1e-9);
+      expect(Math.abs(run.value - truth), source).toBeLessThan(1e-8 * Math.max(1, Math.abs(truth)));
+      const r = ratio(run.value, run.errorEstimate, truth);
+      if (r !== null) expect(r, source).toBeLessThan(1.05);
+    }
   });
 
-  it('covers the variety of series that matter: convergence of every kind and size', () => {
-    expect(REFERENCE_SUMS.length).toBeGreaterThanOrEqual(40);
-    expect(REFERENCE_SUMS.some(([source]) => source.includes('(-1)'))).toBe(true);
-    expect(REFERENCE_SUMS.some(([source]) => source.includes('!'))).toBe(true);
-    expect(REFERENCE_SUMS.some(([source]) => source.includes('ln'))).toBe(true);
+  it('reaches near machine precision with Romberg on smooth functions', () => {
+    for (const { source, a, b, truth, f } of cases) {
+      const run = romberg(f, a, b, 1e-12);
+      expect(Math.abs(run.value - truth), source).toBeLessThan(1e-11 * Math.max(1, Math.abs(truth)));
+      const r = ratio(run.value, run.errorEstimate, truth);
+      if (r !== null) expect(r, source).toBeLessThan(1.05);
+    }
   });
 });

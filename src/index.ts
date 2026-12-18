@@ -1,3 +1,4 @@
-export { runOperation, OPERATION_LABELS, splitRelation, type AlgebraOperation } from './operations';
-export { AlgebraError, type AlgebraErrorKind } from './errors';
-export type { AlgebraResult, ResultLine, ResultTone } from './result';
+export { NumericsError } from './errors';
+export { runNumerics } from './run';
+export { NUMERICS_LABELS, NUMERICS_OPERATIONS, type NumericsInputs, type NumericsOperation, type NumericsResult } from './types';
+export { parseFunction } from './parse';

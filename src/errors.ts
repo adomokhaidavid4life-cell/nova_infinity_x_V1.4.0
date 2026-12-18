@@ -1,11 +1,6 @@
-export type CalculusErrorKind = 'syntax' | 'unsupported' | 'domain';
-
-export class CalculusError extends Error {
-  readonly kind: CalculusErrorKind;
-
-  constructor(message: string, kind: CalculusErrorKind = 'syntax') {
+export class NumericsError extends Error {
+  constructor(message: string) {
     super(message);
-    this.name = 'CalculusError';
-    this.kind = kind;
+    this.name = 'NumericsError';
   }
 }

@@ -1,278 +1,301 @@
 import type { ResultLine } from '@/algebra/result';
+import { CalculusError } from '@/calculus/errors';
+import { computeDefinite } from '@/calculus/definite';
+import { differentiate } from '@/calculus/differentiate';
 import { evalAt } from '@/calculus/evaluate';
+import type { Expr } from '@/calculus/expr';
+import { formatExpr } from '@/calculus/format';
+import { simplify } from '@/calculus/simplify';
 import { formatNumber } from '@/math/format';
-import type { PlotPoint, PlotSpec, ResultTable } from '@/plot/types';
-import { analyzeSeries, type SeriesAnalysis, type SeriesVerdict } from './analysis';
-import { SeriesError } from './errors';
-import { estimateSum } from './estimate';
-import { estimateLimit, exactLimit } from './limits';
-import { identify } from './identify';
-import { parseNumber, parseRecurrence, parseWhole } from './parse';
-import { cobwebPlot, partialSumsPlot, termsPlot } from './plots';
-import { runRecurrence } from './recurrence';
-import { CompensatedSum } from './summation';
-import { compileTerm, type TermFunction } from './term';
-import type { SeriesInputs, SeriesOperation, SeriesResult } from './types';
+import type { PlotSpec, ResultTable } from '@/plot/types';
+import { linearRate, observedOrder } from './convergence';
+import { NumericsError } from './errors';
+import { parseConstant, parseCount, parseFunction, parseTolerance } from './parse';
+import { areaPlot, adaptiveEdges, convergencePlot, edgesOf, MAX_DRAWN_PANELS, rootPlot } from './plots';
+import { adaptiveSimpson, romberg, runFixedRule, type FixedRule } from './quadrature';
+import { bisection, newton, secant, type RootRun } from './roots';
+import type { NumericsInputs, NumericsOperation, NumericsResult } from './types';
 
-const SCAN = 2000;
-const PLOT_TERMS = 60;
-const CHECKPOINTS = [100, 1000, 10_000, 100_000, 1_000_000];
+const MAX_TABLE_ROWS = 60;
 
-const fmt = (value: number): string => (Number.isNaN(value) ? 'undefined' : value === Infinity ? '∞' : value === -Infinity ? '−∞' : formatNumber(value));
-const sci = (value: number): string => (value === 0 ? '0' : value.toExponential(2));
+const fmt = (value: number | null): string => (value === null ? '—' : Number.isNaN(value) ? 'undefined' : formatNumber(value));
+const sci = (value: number | null): string => (value === null || Number.isNaN(value) ? '—' : value === 0 ? '0' : value.toExponential(3));
 
-function readCommon(inputs: SeriesInputs): { start: number; count: number } {
-  return {
-    start: parseWhole(inputs.start, 'The starting index', 0, 10_000),
-    count: parseWhole(inputs.count, 'The number of terms to list', 1, PLOT_TERMS),
+function capRows(rows: readonly (readonly string[])[]): { rows: readonly (readonly string[])[]; footnote?: string } {
+  if (rows.length <= MAX_TABLE_ROWS) return { rows };
+  return { rows: rows.slice(0, MAX_TABLE_ROWS), footnote: `Showing the first ${MAX_TABLE_ROWS} of ${rows.length} rows.` };
+}
+
+function describeOrder(order: number): string {
+  if (order >= 1.8) return 'quadratic';
+  if (order >= 1.35) return 'superlinear';
+  return 'linear';
+}
+
+/* ---------- root finding ---------- */
+
+function rootTable(run: RootRun): ResultTable {
+  const header: Record<RootRun['method'], string[]> = {
+    bisection: ['n', 'a', 'b', 'c = midpoint', 'f(c)', 'Error bound'],
+    newton: ['n', 'xₙ', 'f(xₙ)', 'f′(xₙ)', 'xₙ₊₁', '|step|'],
+    secant: ['n', 'xₙ₋₁', 'xₙ', 'f(xₙ)', 'xₙ₊₁', '|step|'],
   };
-}
-
-function requireDefined(a: TermFunction, start: number, count: number): void {
-  for (let n = start; n <= start + count + 1; n += 1) {
-    const value = a(n);
-    if (!Number.isFinite(value)) throw new SeriesError(`The formula is not defined at n = ${n} (it gives ${Number.isNaN(value) ? 'no number' : value > 0 ? '+∞' : '−∞'}). Change the starting index or the formula.`);
-  }
-}
-
-function termRows(a: TermFunction, start: number, count: number): PlotPoint[] {
-  return Array.from({ length: count }, (_, i) => ({ x: start + i, y: a(start + i) }));
-}
-
-/* ---------- sequence ---------- */
-
-function monotonicity(a: TermFunction, start: number): string {
-  let up = true;
-  let down = true;
-  let strictUp = true;
-  let strictDown = true;
-  let min = Infinity;
-  let max = -Infinity;
-  for (let n = start; n < start + SCAN; n += 1) {
-    const here = a(n);
-    const diff = a(n + 1) - here;
-    const noise = 1e-15 * (1 + Math.abs(here));
-    if (diff < -noise) up = false;
-    if (diff > noise) down = false;
-    if (diff <= noise) strictUp = false;
-    if (diff >= -noise) strictDown = false;
-    min = Math.min(min, here);
-    max = Math.max(max, here);
-  }
-  const checked = `for the first ${SCAN} terms`;
-  const range = `${fmt(min)} ≤ aₙ ≤ ${fmt(max)} ${checked}`;
-  if (up && down) return `Constant. ${range}`;
-  if (strictUp) return `Strictly increasing ${checked}. ${range}`;
-  if (strictDown) return `Strictly decreasing ${checked}. ${range}`;
-  if (up) return `Non-decreasing ${checked}. ${range}`;
-  if (down) return `Non-increasing ${checked}. ${range}`;
-  return `Not monotonic ${checked}. ${range}`;
-}
-
-function runSequence(inputs: SeriesInputs): SeriesResult {
-  const { start, count } = readCommon(inputs);
-  const a = compileTerm(inputs.term);
-  requireDefined(a, start, count);
-
-  const lines: ResultLine[] = [];
-  const notes: string[] = ['Numerical limit estimates come from evaluating the formula at large n. They are evidence, not a proof.'];
-  const exact = exactLimit(inputs.term, a);
-  const estimate = estimateLimit(a, start);
-  let limitForPlot: number | null = null;
-
-  if (exact?.kind === 'finite') {
-    lines.push({ label: 'Limit (symbolic engine)', value: `aₙ → ${exact.text}`, tone: 'exact' });
-    limitForPlot = exact.approx;
-  } else if (exact?.kind === 'infinite') {
-    lines.push({ label: 'Limit (symbolic engine)', value: `aₙ → ${exact.sign > 0 ? '+∞' : '−∞'}, so the sequence diverges`, tone: 'exact' });
-  } else if (estimate.kind === 'converges' && estimate.reliable) {
-    lines.push({ label: 'Limit (numerical estimate)', value: `aₙ → ${fmt(estimate.value)}, within about ${sci(estimate.error)}`, tone: 'approx' });
-    limitForPlot = estimate.value;
-    const closed = identify(estimate.value, estimate.error);
-    if (closed) lines.push({ label: 'Matches', value: `${closed.text} (numerical match, not a proof)`, tone: 'approx' });
-  } else if (estimate.kind === 'converges') {
-    lines.push({ label: 'Limit', value: 'The terms appear to converge, but too slowly for a numerical estimate to be trusted.', tone: 'info' });
-    notes.push(`The latest value computed was about ${fmt(estimate.value)}. Sequences like 1/ln n approach their limit so slowly that no estimate from finite n can be relied on.`);
-  } else if (estimate.kind === 'diverges') {
-    lines.push({ label: 'Behaviour', value: `The terms grow without bound towards ${estimate.sign > 0 ? '+∞' : '−∞'}, so there is no limit`, tone: 'info' });
-  } else if (estimate.kind === 'oscillates') {
-    lines.push({
-      label: 'Behaviour',
-      value:
-        estimate.even !== null && estimate.odd !== null
-          ? `The terms do not settle. The even-numbered terms approach ${fmt(estimate.even)} and the odd-numbered terms approach ${fmt(estimate.odd)}, so there is no limit`
-          : 'The terms keep varying and do not settle, so there is no limit',
-      tone: 'info',
-    });
-  } else {
-    lines.push({ label: 'Limit', value: `Could not be decided numerically: ${estimate.reason}.`, tone: 'info' });
-  }
-  lines.push({ label: 'Shape', value: monotonicity(a, start), tone: 'info' });
-
-  const rows = Array.from({ length: count }, (_, i) => {
-    const n = start + i;
-    return [String(n), fmt(a(n)), fmt(a(n + 1) - a(n))];
-  });
-  return {
-    title: 'Sequence',
-    lines,
-    steps: [
-      `List the terms aₙ from n = ${start}.`,
-      'Ask the Calculus engine for the limit as n → ∞. It treats n as a real variable, so it is only trusted for finite and infinite limits it derives symbolically.',
-      'Otherwise evaluate aₙ in windows of ten consecutive terms near n = 10, 100, …, 10⁶, and study how the values settle.',
-    ],
-    notes,
-    table: { caption: 'Terms', columns: ['n', 'aₙ', 'aₙ₊₁ − aₙ'], rows },
-    plots: [termsPlot(termRows(a, start, PLOT_TERMS), limitForPlot)],
-  };
-}
-
-/* ---------- series ---------- */
-
-const VERDICT_TEXT: Record<SeriesVerdict, string> = {
-  'converges-absolutely': 'Converges absolutely',
-  'converges-conditionally': 'Converges conditionally (Σ|aₙ| diverges)',
-  converges: 'Converges',
-  diverges: 'Diverges',
-  unresolved: 'Could not be decided with these tests',
-};
-
-function partialSumRows(a: TermFunction, start: number, count: number): { rows: string[][]; plotPoints: PlotPoint[] } {
-  const last = Math.max(start + count - 1, start + PLOT_TERMS - 1);
-  const wanted = new Set<number>(CHECKPOINTS.filter((n) => n > start + count - 1));
-  const needed = wanted.size > 0 ? Math.max(last, ...wanted) : last;
-  const total = new CompensatedSum();
-  const rows: string[][] = [];
-  const plotPoints: PlotPoint[] = [];
-  for (let n = start; n <= needed; n += 1) {
-    const term = a(n);
-    total.add(term);
-    if (n <= start + count - 1 || wanted.has(n)) rows.push([String(n), fmt(term), fmt(total.value)]);
-    if (n <= start + PLOT_TERMS - 1) plotPoints.push({ x: n, y: total.value });
-    if (!Number.isFinite(total.value)) break;
-  }
-  return { rows, plotPoints };
-}
-
-function describeAnalysis(analysis: SeriesAnalysis): { steps: string[]; notes: string[] } {
-  const steps = analysis.tests.map((test) => `${test.name}: ${test.detail}`);
-  const notes = ['The tests apply standard theorems. Where a step says estimated or checked numerically, it rests on evaluating the terms at large n, which is evidence rather than proof.'];
-  if (analysis.verdict === 'unresolved') notes.push('None of the tests available here settled this series. That does not mean the question has no answer, only that these tests did not decide it.');
-  if (analysis.verdict === 'converges' && analysis.signs === 'alternating') notes.push('Absolute convergence was not settled: only convergence of the alternating series was established.');
-  return { steps, notes };
-}
-
-function runSeriesOperation(inputs: SeriesInputs): SeriesResult {
-  const { start, count } = readCommon(inputs);
-  const a = compileTerm(inputs.term);
-  requireDefined(a, start, count);
-  const analysis = analyzeSeries(inputs.term, a, start);
-  const { steps, notes } = describeAnalysis(analysis);
-  const lines: ResultLine[] = [{ label: 'Verdict', value: VERDICT_TEXT[analysis.verdict], tone: 'info' }];
-  const converges = analysis.verdict.startsWith('converges');
-  let sumForPlot: number | null = null;
-
-  if (converges) {
-    const sum = estimateSum(a, start, analysis);
-    if (sum.kind === 'sum') {
-      sumForPlot = sum.value;
-      lines.push({ label: 'Sum', value: `Σ aₙ ≈ ${fmt(sum.value)}`, tone: 'approx' });
-      lines.push({ label: 'Estimated error', value: `≈ ${sci(sum.error)}`, tone: 'approx' });
-      const closed = identify(sum.value, sum.error);
-      if (closed) lines.push({ label: 'Matches', value: `${closed.text} (numerical match, not a proof)`, tone: 'approx' });
-      steps.push(`Sum estimated by ${sum.method}.`);
-    } else {
-      lines.push({ label: 'Partial sum only', value: `Sum of the first ${sum.lastIndex - start + 1} terms ≈ ${fmt(sum.value)}`, tone: 'approx' });
-      notes.push('The series converges, but this one approaches its sum too slowly for the sum to be estimated reliably here. The partial sum shown is not close to the true sum.');
+  const rows = run.rows.map((row) => {
+    switch (run.method) {
+      case 'bisection':
+        return [String(row.n), fmt(row.a), fmt(row.b), fmt(row.x), sci(row.fx), sci(row.error)];
+      case 'newton':
+        return [String(row.n), fmt(row.x), sci(row.fx), sci(row.dfx), fmt(row.next), sci(row.error)];
+      case 'secant':
+        return [String(row.n), fmt(row.a), fmt(row.x), sci(row.fx), fmt(row.next), sci(row.error)];
     }
-  } else if (analysis.verdict === 'diverges' && analysis.signs !== 'alternating') {
-    notes.push('The partial sums below grow without settling.');
-  }
-
-  const { rows, plotPoints } = partialSumRows(a, start, count);
-  const table: ResultTable = { caption: 'Terms and partial sums', columns: ['n', 'aₙ', 'Sₙ (partial sum)'], rows };
-  const plots: PlotSpec[] = [partialSumsPlot(plotPoints, sumForPlot), termsPlot(termRows(a, start, PLOT_TERMS), 0, 'aₙ')];
-  return { title: 'Series', lines, steps, notes, table, plots };
+  });
+  const capped = capRows(rows);
+  return { caption: 'Iterations', columns: header[run.method], rows: capped.rows, footnote: capped.footnote };
 }
 
-/* ---------- recurrence ---------- */
+function numericalDerivative(f: (x: number) => number): (x: number) => number {
+  return (x) => {
+    const h = 1e-6 * Math.max(1, Math.abs(x));
+    return (f(x + h) - f(x - h)) / (2 * h);
+  };
+}
 
-function runRecurrenceOperation(inputs: SeriesInputs): SeriesResult {
-  const { start, count } = readCommon(inputs);
-  const expr = parseRecurrence(inputs.recurrence);
-  const x0 = parseNumber(inputs.initial, 'the first term');
-  const run = runRecurrence(expr, x0);
+function runRoot(operation: 'bisection' | 'newton' | 'secant', expr: Expr, inputs: NumericsInputs): NumericsResult {
   const f = (x: number): number => evalAt(expr, x);
-  const lines: ResultLine[] = [];
+  const tolerance = parseTolerance(inputs.tolerance);
+  const maxIterations = parseCount(inputs.maxIterations, 'Maximum iterations', 1, 200);
+  const steps: string[] = [];
   const notes: string[] = [];
-  const outcome = run.outcome;
+  const lines: ResultLine[] = [];
+  let run: RootRun;
+  let bracket: { a: number; b: number } | null = null;
 
-  switch (outcome.kind) {
-    case 'converges': {
-      lines.push({ label: outcome.slow ? 'Outcome (slow convergence)' : 'Outcome', value: `Converges to ${fmt(outcome.limit)}${outcome.slow ? ' very slowly' : ` after about ${outcome.steps} steps`}`, tone: 'approx' });
-      const closed = identify(outcome.limit, 1e-13);
-      if (closed && !outcome.slow) lines.push({ label: 'Matches', value: `${closed.text} (numerical match, not a proof)`, tone: 'approx' });
-      if (outcome.slow) notes.push('The step size is tiny but still shrinking slowly after 5000 iterations. This is typical of a neutral fixed point, where |f′| = 1.');
-      break;
+  if (operation === 'bisection') {
+    const a = parseConstant(inputs.a, 'a').value;
+    const b = parseConstant(inputs.b, 'b').value;
+    run = bisection(f, a, b, tolerance, maxIterations);
+    bracket = { a, b };
+    const width = Math.abs(b - a);
+    steps.push(
+      `f(a) and f(b) have opposite signs, so a continuous f has at least one root in [${fmt(Math.min(a, b))}, ${fmt(Math.max(a, b))}].`,
+      'Take the midpoint c of the bracket and keep the half whose ends still have opposite signs.',
+      `Each step halves the bracket, so after n steps the midpoint is within ${fmt(width)} / 2ⁿ of a root. Reaching ${sci(tolerance)} needs ${Math.max(1, Math.ceil(Math.log2(width / tolerance)))} steps.`
+    );
+    notes.push('Bisection assumes f is continuous on the bracket. If the sign change comes from a pole, the run is reported as not converged.');
+  } else if (operation === 'newton') {
+    const x0 = parseConstant(inputs.x0, 'the starting value x₀').value;
+    let derivative: (x: number) => number;
+    try {
+      const symbolic = differentiate(expr);
+      derivative = (x) => evalAt(symbolic.expr, x);
+      lines.push({ label: 'Derivative used', value: `f′(x) = ${formatExpr(simplify(symbolic.expr))}`, tone: 'exact' });
+    } catch (error) {
+      if (!(error instanceof CalculusError)) throw error;
+      derivative = numericalDerivative(f);
+      notes.push('The symbolic engine could not differentiate this function, so f′ was approximated with a central difference.');
     }
-    case 'diverges':
-      lines.push({ label: 'Outcome', value: `Diverges: the terms grow without bound${outcome.sign === 0 ? '' : outcome.sign > 0 ? ' towards +∞' : ' towards −∞'}`, tone: 'info' });
-      break;
-    case 'cycles':
-      lines.push({ label: 'Outcome', value: `Settles into a cycle of period ${outcome.period}: ${outcome.cycle.map((value) => fmt(value)).join(' → ')} → …`, tone: 'approx' });
-      break;
-    case 'bounded':
-      lines.push({ label: 'Outcome', value: 'Stays bounded but neither converges nor falls into a short cycle (the behaviour looks chaotic)', tone: 'info' });
-      break;
-    case 'undefined':
-      lines.push({ label: 'Outcome', value: `The rule leaves its domain at step ${outcome.step}, where f gives no real number`, tone: 'info' });
-      break;
+    run = newton(f, derivative, x0, tolerance, maxIterations);
+    steps.push(
+      'Newton’s method replaces f by its tangent line at xₙ and moves to where that line crosses zero: xₙ₊₁ = xₙ − f(xₙ) / f′(xₙ).',
+      'Near a simple root the number of correct digits roughly doubles each step.'
+    );
+    notes.push('Newton’s method can fail when f′ is zero near the iterate, or converge to a different root than the one you wanted. The start value decides which.');
+  } else {
+    const x0 = parseConstant(inputs.x0, 'the first starting value x₀').value;
+    const x1 = parseConstant(inputs.x1, 'the second starting value x₁').value;
+    run = secant(f, x0, x1, tolerance, maxIterations);
+    steps.push(
+      'The secant method draws the line through the last two points on the curve and moves to where it crosses zero: xₙ₊₁ = xₙ − f(xₙ)(xₙ − xₙ₋₁) / (f(xₙ) − f(xₙ₋₁)).',
+      'It needs no derivative. Its order of convergence is about 1.618 near a simple root.'
+    );
+    notes.push('Unlike bisection, the secant method does not keep a bracket, so it can leave the region you chose and is not guaranteed to converge.');
   }
-  if (run.derivativeText !== null) lines.push({ label: 'Derivative', value: `f′(x) = ${run.derivativeText}`, tone: 'exact' });
-  else notes.push('The symbolic engine could not differentiate f, so f′ was approximated numerically.');
-  run.fixedPoints.forEach((point, index) => {
-    const closed = identify(point.x, 1e-12);
-    const showClosed = closed !== null && closed.text !== fmt(point.x);
-    lines.push({
-      label: `Fixed point ${index + 1}`,
-      value: `x ≈ ${fmt(point.x)}${showClosed ? ` = ${closed.text}` : ''}, ${point.stability}, f′ ≈ ${fmt(point.slope)}`,
-      tone: 'approx',
-    });
-  });
-  if (run.fixedPoints.length === 0) lines.push({ label: 'Fixed points', value: 'None found in the window searched', tone: 'info' });
-  notes.push('A fixed point L satisfies f(L) = L. If |f′(L)| < 1 the iteration is pulled towards L from nearby starts; if |f′(L)| > 1 it is pushed away. Fixed points are searched for in a window around the orbit, so ones far outside it can be missed.');
+  steps.push(`Stopped: ${run.reason}`);
 
-  // List the requested number of terms even after the orbit has settled, since the sequence itself carries on.
-  const terms: number[] = [x0];
-  while (terms.length < PLOT_TERMS + 1) {
-    const next = f(terms[terms.length - 1]);
-    if (!Number.isFinite(next) || Math.abs(next) > 1e100) break;
-    terms.push(next);
+  const errors = run.rows.map((row) => row.error).filter((error) => Number.isFinite(error));
+  const order = observedOrder(errors);
+  const rate = linearRate(errors);
+
+  lines.unshift(
+    { label: 'Status', value: run.converged ? 'Converged' : 'Did not converge', tone: 'info' },
+    { label: run.converged ? 'Root estimate' : 'Last iterate', value: `x ≈ ${fmt(run.root)}`, tone: 'approx' },
+    run.errorKind === 'bound'
+      ? { label: 'Error bound (guaranteed)', value: `≤ ${sci(run.error)}`, tone: 'info' }
+      : Number.isFinite(run.error)
+        ? { label: 'Estimated error (last step)', value: `≈ ${sci(run.error)}`, tone: 'approx' }
+        : { label: 'Estimated error', value: 'Not available, because no step could be taken', tone: 'info' },
+    { label: 'Residual', value: `|f(x)| = ${sci(run.residual)}`, tone: 'approx' },
+    { label: 'Iterations', value: String(run.rows.length), tone: 'info' }
+  );
+  if (operation === 'bisection' && rate !== null && run.rows.length >= 3) {
+    lines.push({ label: 'Convergence', value: `linear, the bracket shrinks by a factor of ${rate.toFixed(2)} each step`, tone: 'info' });
+  } else if (order !== null) {
+    lines.push({ label: 'Observed order of convergence', value: `≈ ${order.toFixed(2)} (${describeOrder(order)})`, tone: 'info' });
+    if (operation !== 'bisection' && order < 1.3 && rate !== null && rate > 0.3 && rate < 0.95) {
+      notes.push(
+        `Convergence is only linear, with the error shrinking by about ${rate.toFixed(2)} per step. That is typical of a repeated root, where f and f′ both vanish. The multiplicity is roughly ${Math.round(1 / (1 - rate))}.`
+      );
+    }
   }
-  const rows = terms.slice(0, count).map((here, i) => [String(start + i), fmt(here), terms[i + 1] === undefined ? '—' : fmt(terms[i + 1] - here)]);
-  const limit = outcome.kind === 'converges' ? outcome.limit : null;
-  const points: PlotPoint[] = terms.slice(0, PLOT_TERMS).map((value, i) => ({ x: start + i, y: value }));
+
+  const plots: PlotSpec[] = [rootPlot(f, run, bracket)];
+  const convergence = convergencePlot(run);
+  if (convergence) plots.push(convergence);
+  const title = operation === 'bisection' ? 'Bisection method' : operation === 'newton' ? 'Newton’s method' : 'Secant method';
+  return { title, lines, steps, notes, table: run.rows.length > 0 ? rootTable(run) : null, plots };
+}
+
+/* ---------- quadrature ---------- */
+
+function exactComparison(expr: Expr, lower: Expr, upper: Expr, approx: number): { lines: ResultLine[]; notes: string[] } {
+  try {
+    const outcome = computeDefinite(expr, lower, upper);
+    if (outcome.kind === 'exact') {
+      return {
+        lines: [
+          { label: 'Exact value (symbolic engine)', value: formatExpr(simplify(outcome.value)), tone: 'exact' },
+          { label: 'Actual error', value: sci(Math.abs(approx - outcome.approx)), tone: 'approx' },
+        ],
+        notes: [],
+      };
+    }
+  } catch (error) {
+    if (!(error instanceof CalculusError)) throw error;
+  }
+  return { lines: [], notes: ['No exact antiderivative was found, so the estimated error cannot be compared with a true value.'] };
+}
+
+function limits(inputs: NumericsInputs) {
+  const lower = parseConstant(inputs.a, 'the lower limit a');
+  const upper = parseConstant(inputs.b, 'the upper limit b');
+  if (!(lower.value < upper.value)) throw new NumericsError('The lower limit a must be smaller than the upper limit b.');
+  return { lower, upper };
+}
+
+function runFixed(rule: FixedRule, expr: Expr, inputs: NumericsInputs): NumericsResult {
+  const f = (x: number): number => evalAt(expr, x);
+  const { lower, upper } = limits(inputs);
+  const a = lower.value;
+  const b = upper.value;
+  const n = parseCount(inputs.panels, 'The number of panels', rule === 'simpson' ? 2 : 1, 100000);
+  if (rule === 'simpson' && n % 2 !== 0) throw new NumericsError('Simpson’s rule needs an even number of panels.');
+  const run = runFixedRule(rule, f, a, b, n);
+  const exact = exactComparison(expr, lower.expr, upper.expr, run.value);
+  const h = (b - a) / n;
+
+  const nodes = n <= MAX_DRAWN_PANELS ? Array.from({ length: n + 1 }, (_, i) => ({ x: a + i * h, y: f(a + i * h) })) : undefined;
+  const refinement = capRows(
+    run.refinement.map((row) => [String(row.panels), fmt(row.value), row.change === null ? '—' : sci(row.change), row.order === null ? '—' : row.order.toFixed(2)])
+  );
   return {
-    title: 'Recurrence',
-    lines,
-    steps: [
-      `Start from the first term ${fmt(x0)} (at n = ${start}) and repeat aₙ₊₁ = f(aₙ).`,
-      'A fixed point of f is a value where f(L) = L. If the iteration converges, its limit must be one.',
-      'In the cobweb diagram each step goes vertically to the curve y = f(x) and horizontally to the line y = x.',
+    title: rule === 'trapezoid' ? 'Trapezoid rule' : 'Simpson’s rule',
+    lines: [
+      { label: `Approximation (${n} panels)`, value: `≈ ${fmt(run.value)}`, tone: 'approx' },
+      { label: 'Estimated error', value: `≈ ${sci(run.errorEstimate)}`, tone: 'approx' },
+      ...exact.lines,
+      { label: 'Function evaluations (with the refinement table)', value: String(run.evaluations), tone: 'info' },
     ],
-    notes,
-    table: { caption: 'Terms', columns: ['n', 'aₙ', 'aₙ₊₁ − aₙ'], rows },
-    plots: [cobwebPlot(f, run.orbit, run.fixedPoints), termsPlot(points, limit)],
+    steps:
+      rule === 'trapezoid'
+        ? [
+            `Split [${fmt(a)}, ${fmt(b)}] into ${n} panels of width h = (b − a)/n = ${fmt(h)}.`,
+            'Replace f on each panel by the straight line through its end points and add the trapezoid areas: T = h·[f(a)/2 + f(x₁) + … + f(xₙ₋₁) + f(b)/2].',
+            'The error of this rule shrinks like h², so doubling the panels should cut the error by about 4.',
+          ]
+        : [
+            `Split [${fmt(a)}, ${fmt(b)}] into ${n} panels of width h = (b − a)/n = ${fmt(h)}.`,
+            'Fit a parabola through each pair of panels: S = (h/3)·[f(a) + 4f(x₁) + 2f(x₂) + 4f(x₃) + … + 4f(xₙ₋₁) + f(b)].',
+            'The error of this rule shrinks like h⁴, so doubling the panels should cut the error by about 16. It is exact for cubic polynomials.',
+          ],
+    notes: [
+      `The error estimate compares ${n} panels with ${2 * n}: |I(n) − I(2n)| × ${rule === 'trapezoid' ? '4/3' : '16/15'}. It assumes f is smooth on [a, b], and it is an estimate, not a bound.`,
+      ...exact.notes,
+    ],
+    table: { caption: 'Refinement: the value should settle as the panels double', columns: ['Panels', 'Approximation', 'Change', 'Observed order'], rows: refinement.rows, footnote: refinement.footnote },
+    plots: [areaPlot(f, a, b, { edges: edgesOf(a, b, n), nodes, connectNodes: rule === 'trapezoid' })],
   };
 }
 
-export function runSeries(operation: SeriesOperation, inputs: SeriesInputs): SeriesResult {
+function runAdaptive(expr: Expr, inputs: NumericsInputs): NumericsResult {
+  const f = (x: number): number => evalAt(expr, x);
+  const { lower, upper } = limits(inputs);
+  const tolerance = parseTolerance(inputs.tolerance);
+  const run = adaptiveSimpson(f, lower.value, upper.value, tolerance);
+  const exact = exactComparison(expr, lower.expr, upper.expr, run.value);
+  const rows = capRows(
+    run.panels.map((panel, index) => [String(index + 1), fmt(panel.a), fmt(panel.b), sci(panel.b - panel.a), fmt(panel.value), String(panel.depth)])
+  );
+  const notes = [
+    'Each panel is accepted when Simpson’s rule on its halves agrees with the whole to within 15 × its share of the tolerance. Panels are small where f changes quickly and large where it is smooth.',
+    ...exact.notes,
+  ];
+  if (run.depthLimited) notes.push('Some panels reached the depth limit before meeting their tolerance, so the error estimate may be optimistic near those panels. The integrand may have a singularity or a kink.');
+  return {
+    title: 'Adaptive Simpson',
+    lines: [
+      { label: 'Approximation', value: `≈ ${fmt(run.value)}`, tone: 'approx' },
+      { label: 'Estimated error', value: `≈ ${sci(run.errorEstimate)}`, tone: 'approx' },
+      ...exact.lines,
+      { label: 'Panels used', value: String(run.panels.length), tone: 'info' },
+      { label: 'Function evaluations', value: String(run.evaluations), tone: 'info' },
+    ],
+    steps: [
+      `Start with Simpson’s rule on the whole interval [${fmt(lower.value)}, ${fmt(upper.value)}] and on its two halves.`,
+      'If the two answers differ by more than 15 × tolerance, split the interval and repeat on each half with half the tolerance. Otherwise accept the halves, plus a Richardson correction of one fifteenth of the difference.',
+    ],
+    notes,
+    table: { caption: 'Accepted panels', columns: ['#', 'Left', 'Right', 'Width', 'Contribution', 'Depth'], rows: rows.rows, footnote: rows.footnote },
+    plots: [areaPlot(f, lower.value, upper.value, { edges: adaptiveEdges(run.panels) })],
+  };
+}
+
+function runRomberg(expr: Expr, inputs: NumericsInputs): NumericsResult {
+  const f = (x: number): number => evalAt(expr, x);
+  const { lower, upper } = limits(inputs);
+  const tolerance = parseTolerance(inputs.tolerance);
+  const run = romberg(f, lower.value, upper.value, tolerance);
+  const exact = exactComparison(expr, lower.expr, upper.expr, run.value);
+  const columns = Math.min(run.table.length, 6);
+  const table: ResultTable = {
+    caption: 'Romberg table: column j has had j Richardson steps',
+    columns: ['Panels', ...Array.from({ length: columns }, (_, j) => `R(k,${j})`)],
+    rows: run.table.map((row, k) => [String(2 ** k), ...Array.from({ length: columns }, (_, j) => (j < row.length ? fmt(row[j]) : ''))]),
+    footnote: run.table.length > 0 && run.table[run.table.length - 1].length > columns ? `Columns beyond R(k,${columns - 1}) are used but not shown.` : undefined,
+  };
+  return {
+    title: 'Romberg integration',
+    lines: [
+      { label: 'Approximation', value: `≈ ${fmt(run.value)}`, tone: 'approx' },
+      { label: 'Estimated error', value: `≈ ${sci(run.errorEstimate)}`, tone: 'approx' },
+      ...exact.lines,
+      { label: 'Status', value: run.converged ? 'Reached the tolerance' : 'Stopped at the level limit without reaching the tolerance', tone: 'info' },
+      { label: 'Function evaluations', value: String(run.evaluations), tone: 'info' },
+    ],
+    steps: [
+      'Column 0 holds trapezoid estimates with 1, 2, 4, 8, … panels.',
+      'Each later column removes the leading error term of the one before it: R(k,j) = R(k,j−1) + (R(k,j−1) − R(k−1,j−1)) / (4ʲ − 1). Column 1 is Simpson’s rule, column 2 is Boole’s rule.',
+      'The diagonal R(k,k) is the best estimate. The change along the diagonal is the error estimate.',
+    ],
+    notes: ['Romberg integration is very accurate for smooth functions, and its error estimate is only meaningful when f is smooth on the whole interval.', ...exact.notes],
+    table,
+    plots: [areaPlot(f, lower.value, upper.value, { edges: [] })],
+  };
+}
+
+export function runNumerics(operation: NumericsOperation, inputs: NumericsInputs): NumericsResult {
+  const expr = parseFunction(inputs.f);
   switch (operation) {
-    case 'sequence':
-      return runSequence(inputs);
-    case 'series':
-      return runSeriesOperation(inputs);
-    case 'recurrence':
-      return runRecurrenceOperation(inputs);
+    case 'bisection':
+    case 'newton':
+    case 'secant':
+      return runRoot(operation, expr, inputs);
+    case 'trapezoid':
+    case 'simpson':
+      return runFixed(operation, expr, inputs);
+    case 'adaptive':
+      return runAdaptive(expr, inputs);
+    case 'romberg':
+      return runRomberg(expr, inputs);
   }
 }
